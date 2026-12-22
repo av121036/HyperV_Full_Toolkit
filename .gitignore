@@ -1,3 +1,5 @@
 # 本機備份與執行紀錄,不進版控
 *.bak-*
 *.log
+# Game_Log_Collect output (contains machine name / event logs)
+GameLog_*.txt
