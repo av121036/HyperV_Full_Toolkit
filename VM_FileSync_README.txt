@@ -4,9 +4,7 @@
 
 檔案
 ----
-VM_FileSync_v1.0.ps1        核心引擎(可單獨用命令列跑)
-VM_FileSync_GUI_v1.0.ps1    圖形介面
-VM_FileSync_v1.0.bat        啟動器(自動提權,雙擊這個)
+VM_FileSync_v1.0.bat        單一檔案版(自動提權,雙擊這個);引擎與圖形介面都包在裡面
 VM_FileSync_README.txt      本檔
 
 
@@ -97,16 +95,15 @@ Defender 排除是怎麼做的(重要,有個非顯而易見的機制)
 ----
 雙擊 VM_FileSync_v1.0.bat(會自動要求提權)。
 
-命令列(要以系統管理員身分執行):
+命令列(在 cmd 執行,會自動要求提權;路徑請用單引號):
   # 先看六台 VM 現況與可否同步,不動任何東西
-  .\VM_FileSync_v1.0.ps1 -ListOnly
+  VM_FileSync_v1.0.bat -ListOnly
 
   # 乾跑,只印會做什麼
-  .\VM_FileSync_v1.0.ps1 -VMName 4 -Dest 'C:\VMShare' -AddExclusion -DryRun
+  VM_FileSync_v1.0.bat -VMName 4 -Dest 'C:\VMShare' -AddExclusion -DryRun
 
   # 實際同步到多台
-  .\VM_FileSync_v1.0.ps1 -VMName 2,3,4 -Source 'C:\Users\User\Desktop\share_folder' `
-                         -Dest 'C:\VMShare' -AddExclusion
+  VM_FileSync_v1.0.bat -VMName 2,3,4 -Source 'C:\Users\User\Desktop\share_folder' -Dest 'C:\VMShare' -AddExclusion
 
 參數
   -Source           來源資料夾,預設 <使用者>\Desktop\share_folder
