@@ -47,7 +47,7 @@ exit /b %RC%
 #        (C:\Program Files\Gamania\maplestory_classic)
 #      - 勾選要搬的遊戲 -> 關 VM -> 掛 VHDX -> robocopy -> 卸載
 #    分頁 2「SMB 共享資料夾」 = Host_Share v1.5 全套
-#      - 建共享 + NTFS 權限 + 關密碼保護 + 防火牆 + ICMP
+#      - 建共享 + NTFS 權限 + 防火牆 + ICMP
 #      - 產生 VM 端 VM_Share_Connect / Update_Host_IP bat + README
 #
 #  參數:
@@ -251,6 +251,18 @@ $lblCopyNote.ForeColor = [System.Drawing.Color]::DimGray
 $tabCopy.Controls.Add($lblCopyNote)
 
 $script:GameJobs = @()
+$script:GuiExit = 0
+
+# 還要多少空間 = 來源大小 - 目的端已存在的同名檔大小
+function Get-CopyBytes([string]$Src, [string]$Dst) {
+    $sum = [long]0
+    foreach ($f in (Get-ChildItem -LiteralPath $Src -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        $sum += $f.Length
+        $old = New-Object System.IO.FileInfo (Join-Path $Dst $f.FullName.Substring($Src.Length + 1))
+        if ($old.Exists) { $sum -= $old.Length }
+    }
+    return [math]::Max([long]0, $sum)
+}
 
 function Refresh-VMList {
     $cboVM.Items.Clear()
@@ -305,19 +317,24 @@ $btnCopy.Add_Click({
         Log-Step ('目標 VM: ' + $vmName + ' | 要複製 ' + $sel.Count + ' 個遊戲')
 
         # --- VM 必須關機 ---
-        $vm = Get-VM -Name $vmName -ErrorAction Stop
+        $vm = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -eq $vmName })
+        if ($vm.Count -ne 1) { Log-Err ('名稱為「' + $vmName + '」的 VM 有 ' + $vm.Count + ' 台,無法確定要用哪一台,已停止'); return }
+        $vm = $vm[0]
+        if ($vm.State -eq 'Saved') { Log-Err 'VM 是「已儲存」狀態,請先開機再正常關機後重試 (不會自動丟棄已儲存的狀態)'; return }
         if ($vm.State -ne 'Off') {
             $ans = [System.Windows.Forms.MessageBox]::Show(
                 ('VM「' + $vmName + '」目前是 ' + $vm.State + ' 狀態,複製需要關機。' + "`n`n要立即強制關機嗎?"),
                 '需要關機', 'YesNo', 'Warning')
             if ($ans -ne 'Yes') { Log-Err '已取消 (VM 未關機)'; return }
             Log-Step ('關閉 ' + $vmName + ' ...')
-            Stop-VM -Name $vmName -Force -ErrorAction Stop
+            Stop-VM -VM $vm -Force -ErrorAction Stop
+            $vm = Get-VM -Id $vm.Id -ErrorAction Stop
+            if ($vm.State -ne 'Off') { Log-Err ('VM 沒有關機成功 (目前 ' + $vm.State + '),已停止'); return }
             Log-OK '已關機'
         }
 
         # --- 掛載 VHDX ---
-        $hdd = Get-VMHardDiskDrive -VMName $vmName | Select-Object -First 1
+        $hdd = Get-VMHardDiskDrive -VM $vm | Select-Object -First 1
         if (-not $hdd) { Log-Err '這個 VM 沒有掛 VHDX'; return }
         $vhdPath = $hdd.Path
         Log-Info ('VHDX: ' + $vhdPath)
@@ -345,12 +362,22 @@ $btnCopy.Add_Click({
                 throw ('找不到 ' + $vmDrive + '\Windows,這個 VHDX 可能不是系統碟')
             }
 
-            try {
-                $vol = Get-Volume -DriveLetter $sysPart.DriveLetter -ErrorAction SilentlyContinue
-                if ($vol) {
-                    Log-Info ('VM 系統碟剩餘空間: {0:N1} GB / {1:N1} GB' -f ($vol.SizeRemaining / 1GB), ($vol.Size / 1GB))
+            # --- 空間檢查 (不夠就不要開始複製) ---
+            Log-Step '計算需要的空間 ...'
+            $need = [long]0
+            foreach ($j in $sel) { $need += Get-CopyBytes $j.Src (Join-Path $vmDrive $j.DstRel) }
+            $vol = Get-Volume -DriveLetter $sysPart.DriveLetter -ErrorAction Stop
+            Log-Info ('VM 系統碟剩餘空間: {0:N1} GB / {1:N1} GB,這次需要 {2:N1} GB' -f ($vol.SizeRemaining / 1GB), ($vol.Size / 1GB), ($need / 1GB))
+            if ($vol.SizeRemaining -lt $need + 1GB) { throw 'VM 系統碟空間不足 (要多留 1 GB),沒有複製任何檔案' }
+            $vhd = Get-VHD -Path $vhdPath -ErrorAction Stop
+            if ($vhd.VhdType -ne 'Fixed' -and $vhdPath -match '^[A-Za-z]:') {
+                # 動態磁碟會長大,主機磁碟也要夠
+                $grow = [math]::Min($need, [math]::Max([long]0, $vhd.Size - $vhd.FileSize))
+                $hostVol = Get-Volume -DriveLetter $vhdPath.Substring(0, 1) -ErrorAction Stop
+                if ($hostVol.SizeRemaining -lt $grow + 1GB) {
+                    throw ('主機 {0} 槽空間不足: VHDX 可能長大 {1:N1} GB,只剩 {2:N1} GB。沒有複製任何檔案' -f $vhdPath.Substring(0, 1), ($grow / 1GB), ($hostVol.SizeRemaining / 1GB))
                 }
-            } catch {}
+            }
 
             # --- 逐一 robocopy ---
             $jobIdx = 0
@@ -396,7 +423,9 @@ $btnCopy.Add_Click({
                     Dismount-VHD -Path $vhdPath -ErrorAction Stop
                     Log-OK '卸載完成'
                 } catch {
+                    $script:GuiExit = 1
                     Log-Err ('卸載失敗(可能被佔用): ' + $_.Exception.Message)
+                    Log-Err '卸載成功之前請不要開啟這台 VM'
                     Log-Info ('請關閉檔案總管後手動執行: Dismount-VHD -Path "' + $vhdPath + '"')
                 }
             }
@@ -419,7 +448,7 @@ $lblHost.AutoSize = $true
 $tabShare.Controls.Add($lblHost)
 
 $lblIP = New-Object System.Windows.Forms.Label
-$lblIP.Text = '備援 IP:'
+$lblIP.Text = 'VM 接的網卡:'
 $lblIP.Location = New-Object System.Drawing.Point(15, 52)
 $lblIP.AutoSize = $true
 $tabShare.Controls.Add($lblIP)
@@ -500,30 +529,50 @@ $btnOpenShare.Size = New-Object System.Drawing.Size(180, 46)
 $tabShare.Controls.Add($btnOpenShare)
 
 $lblShareNote = New-Object System.Windows.Forms.Label
-$lblShareNote.Text = "建立完成後,把共享資料夾裡的 VM_Share_Connect_v1.5.bat 複製到 VM 桌面,`n在 VM 內以系統管理員身分執行;第一次跑完要重開 VM 一次 (UAC 設定重開才生效)。"
+$lblShareNote.Text = "「VM 接的網卡」決定哪些 VM 連得進來:防火牆只替選到的那張加規則。VM 分別接不同交換器時,每張各按一次「建立 SMB 共享」。`n建立完成後,把共享資料夾裡的 VM_Share_Connect_v1.5.bat 複製到 VM 桌面,`n在 VM 內以系統管理員身分執行;第一次跑完要重開 VM 一次 (UAC 設定重開才生效)。"
 $lblShareNote.Location = New-Object System.Drawing.Point(15, 300)
-$lblShareNote.Size = New-Object System.Drawing.Size(860, 50)
+$lblShareNote.Size = New-Object System.Drawing.Size(860, 66)
 $lblShareNote.ForeColor = [System.Drawing.Color]::DimGray
 $tabShare.Controls.Add($lblShareNote)
 
+# 有 VM 接著的主機網卡名稱 (vEthernet (交換器名稱));查不到就回空的,不亂猜
+function Get-VMAdapterAlias {
+    try {
+        return @(Get-VM -ErrorAction Stop | Get-VMNetworkAdapter -ErrorAction Stop |
+            Where-Object { $_.SwitchName } | ForEach-Object { 'vEthernet (' + $_.SwitchName + ')' } | Select-Object -Unique)
+    } catch { return @() }
+}
+
+# 是不是 Hyper-V 內建的 Default Switch (名稱可能被翻譯,所以也用它固定的 Id 查)
+function Test-DefaultSwitchAlias([string]$Alias) {
+    if ($Alias -eq 'vEthernet (Default Switch)') { return $true }
+    try {
+        $sw = Get-VMSwitch -Id 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444' -ErrorAction Stop
+        return ($Alias -eq ('vEthernet (' + $sw.Name + ')'))
+    } catch { return $false }
+}
+
 function Refresh-IPList {
     $cboIP.Items.Clear()
+    $script:HostIpAliases = @()
     try {
         $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
             Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.IPAddress -ne '127.0.0.1' } |
             Where-Object { $_.PrefixOrigin -eq 'Manual' -or $_.PrefixOrigin -eq 'Dhcp' } |
             Sort-Object InterfaceMetric
-        $preferIdx = -1
+        $vmAliases = @(Get-VMAdapterAlias)
+        $fit = @()
         $i = 0
         foreach ($ip in $ips) {
             $tag = ''
-            if ($ip.InterfaceAlias -match 'vEthernet|Hyper-V|Default Switch') { $tag = '   << VM 用這條'; if ($preferIdx -lt 0) { $preferIdx = $i } }
+            if ($vmAliases -contains $ip.InterfaceAlias) { $tag = '   << VM 用這條'; $fit += $i }
             [void]$cboIP.Items.Add(('{0}  ({1}){2}' -f $ip.IPAddress, $ip.InterfaceAlias, $tag))
+            $script:HostIpAliases += $ip.InterfaceAlias
             $i++
         }
-        if ($cboIP.Items.Count -gt 0) {
-            $cboIP.SelectedIndex = $(if ($preferIdx -ge 0) { $preferIdx } else { 0 })
-        }
+        # 只有一張符合才自動選,其他情況要使用者自己選,免得開錯網卡
+        if ($fit.Count -eq 1) { $cboIP.SelectedIndex = $fit[0] }
+        elseif ($cboIP.Items.Count -gt 0) { Log-Info '請自己選「VM 接的網卡」(Hyper-V 管理員 -> VM 設定 -> 網路介面卡,看接哪個交換器)' }
         Log-OK ('網卡清單已更新: ' + $cboIP.Items.Count + ' 條')
     } catch {
         Log-Err ('讀取網卡失敗: ' + $_.Exception.Message)
@@ -548,8 +597,10 @@ $btnShare.Add_Click({
     $btnShare.Enabled = $false
     try {
         $hostName = $env:COMPUTERNAME
-        if ($cboIP.SelectedIndex -lt 0) { Log-Err '請先選擇備援 IP'; return }
+        if ($cboIP.SelectedIndex -lt 0) { Log-Err '請先選擇「VM 接的網卡」'; return }
         $hostIp = ([string]$cboIP.SelectedItem -split '\s+')[0]
+        $hostAlias = $script:HostIpAliases[$cboIP.SelectedIndex]
+        $failed = @()
         $sharePath = $txtSharePath.Text.Trim()
         $shareName = $txtShareName.Text.Trim()
         if (-not $sharePath) { Log-Err '共享路徑不能是空的'; return }
@@ -559,21 +610,36 @@ $btnShare.Add_Click({
         Log-Step ('建立 SMB 共享: \\{0}\{1}  (備援 \\{2}\{1})' -f $hostName, $shareName, $hostIp)
 
         # 1. 資料夾
-        if (-not (Test-Path $sharePath)) {
+        $existed = Test-Path $sharePath
+        if (-not $existed) {
             New-Item -Path $sharePath -ItemType Directory -Force | Out-Null
             Log-OK ('已建立資料夾: ' + $sharePath)
         }
+        if ($sharePath -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $sharePath -PathType Container)) {
+            Log-Err ('資料夾路徑無效: ' + $sharePath + '  (要用 D:\資料夾 這種完整路徑)'); return
+        }
 
-        # 2. NTFS 權限
-        Log-Step 'NTFS 權限 (Everyone 可讀寫)'
-        try {
-            $null = icacls $sharePath /grant "Everyone:(OI)(CI)M" /T 2>&1
-            Log-OK 'NTFS 權限設定完成'
-        } catch { Log-Err ('NTFS 權限失敗: ' + $_.Exception.Message) }
-
-        # 3. SMB 共享
+        # 2. NTFS 權限 (只增加,不移除原有權限)
         $shareAccess = if ($rdoRO.Checked) { 'Read' } else { 'Change' }
         $modeName    = if ($rdoRO.Checked) { '唯讀' } else { '讀寫' }
+        $ntfsRight   = if ($rdoRO.Checked) { 'RX' } else { 'M' }
+        $ntfsText    = if ($rdoRO.Checked) { '讀取' } else { '讀取、修改、刪除' }
+        $isRoot = $sharePath -match '^[A-Za-z]:\\+$'
+        if ($existed -and ($isRoot -or (Get-ChildItem -LiteralPath $sharePath -Force -ErrorAction SilentlyContinue | Select-Object -First 1))) {
+            $what = if ($isRoot) { '是整顆磁碟!' } else { '裡面已經有檔案。' }
+            $ans = [System.Windows.Forms.MessageBox]::Show(
+                ($sharePath + ' ' + $what + "`n`n將對裡面「所有」檔案和子資料夾,加上 Everyone (任何帳號) 可「" + $ntfsText + "」的權限。`n`n確定要繼續嗎?"),
+                '確認資料夾權限', 'YesNo', 'Warning', 'Button2')
+            if ($ans -ne 'Yes') { Log-Err '已取消,沒有更改權限,也沒有建立共享'; return }
+        }
+        Log-Step ('NTFS 權限 (Everyone ' + $modeName + ')')
+        try {
+            $null = icacls $sharePath /grant "Everyone:(OI)(CI)$ntfsRight" /T 2>&1
+            if ($LASTEXITCODE -ne 0) { throw ('icacls code=' + $LASTEXITCODE) }
+            Log-OK 'NTFS 權限設定完成'
+        } catch { Log-Err ('NTFS 權限失敗: ' + $_.Exception.Message); $failed += 'NTFS 權限' }
+
+        # 3. SMB 共享
         Log-Step ('建立共享 (' + $modeName + ')')
         Get-SmbShare -Name $shareName -ErrorAction SilentlyContinue | Remove-SmbShare -Force -ErrorAction SilentlyContinue
         if ($shareAccess -eq 'Read') {
@@ -583,35 +649,44 @@ $btnShare.Add_Click({
         }
         Log-OK 'SMB 共享建立成功'
 
-        # 4. 關密碼保護共享
-        Log-Step '關閉密碼保護共享 (登錄檔)'
-        try {
-            New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' `
-                -Name 'EveryoneIncludesAnonymous' -Value 1 -PropertyType DWord -Force | Out-Null
-            New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' `
-                -Name 'RestrictNullSessAccess' -Value 0 -PropertyType DWord -Force | Out-Null
-            Log-OK '登錄檔已設定'
-        } catch { Log-Err ('登錄檔失敗: ' + $_.Exception.Message) }
-
+        # 4. 重啟 SMB Server
+        #    (不再改 EveryoneIncludesAnonymous / RestrictNullSessAccess:
+        #     這兩個只影響匿名連線,免密碼的訪客登入用不到)
         Log-Step '重啟 SMB Server 服務'
         try {
             Restart-Service LanmanServer -Force -ErrorAction Stop
             Log-OK 'LanmanServer 已重啟'
-        } catch { Log-Err ('重啟失敗: ' + $_.Exception.Message) }
+        } catch { Log-Err ('重啟失敗: ' + $_.Exception.Message); $failed += 'SMB Server 服務' }
 
-        # 5. 防火牆
-        Log-Step '防火牆放行 檔案及印表機共用 + ICMP'
+        # 5. 防火牆 (替選定的網卡 + 本地子網路加規則;Default Switch 會被當成公用網路,所以不限設定檔)
+        Log-Step ('防火牆放行共享、主機名稱查詢、ping (網卡: ' + $hostAlias + ')')
         try {
-            Get-NetFirewallRule -DisplayGroup '檔案及印表機共用' -ErrorAction SilentlyContinue |
-                Set-NetFirewallRule -Enabled True -Profile Any -ErrorAction SilentlyContinue
-            Get-NetFirewallRule -DisplayGroup 'File and Printer Sharing' -ErrorAction SilentlyContinue |
-                Set-NetFirewallRule -Enabled True -Profile Any -ErrorAction SilentlyContinue
-            netsh advfirewall firewall add rule name="ICMP Allow incoming V4" protocol=icmpv4:8,any dir=in action=allow 2>&1 | Out-Null
-            Log-OK '防火牆規則已啟用'
-        } catch { Log-Err ('防火牆失敗: ' + $_.Exception.Message) }
+            $fwGroup = 'VM Share Folder'
+            $fwTag = ' - ' + $hostAlias
+            Get-NetFirewallRule -Group $fwGroup -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName.EndsWith($fwTag) } | Remove-NetFirewallRule -ErrorAction Stop
+            $fw = @{ Group = $fwGroup; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'
+                     RemoteAddress = 'LocalSubnet'; ErrorAction = 'Stop' }
+            $scope = @{}
+            if (Test-DefaultSwitchAlias $hostAlias) {
+                # Default Switch 的網卡重開機可能重建,綁網卡的規則會失效,所以改成限制主機端位址。
+                # 它每次開機從這兩段私有位址挑一小段來用 (IP 會變,不能只寫現在的)
+                $scope.LocalAddress = '172.16.0.0/12', '192.168.0.0/16'
+                Log '[!] 注意: Default Switch 的規則照位址限制,不綁網卡。主機連的網路(家裡、公司、公用 Wi-Fi)若是 172.16-31.x 或 192.168.x,同網段的其他電腦也連得到共享埠。不要帶這台主機連公用 Wi-Fi' ([System.Drawing.Color]::Orange)
+            } else {
+                $fw.InterfaceAlias = $hostAlias
+            }
+            New-NetFirewallRule @fw @scope -DisplayName ('VM Share SMB' + $fwTag) -Protocol TCP -LocalPort 445 | Out-Null
+            # 主機名稱查詢: NetBIOS 137 / mDNS 5353 (.local) / LLMNR 5355
+            # 查詢是送到廣播/群播位址,不能加 LocalAddress 限制,否則會查不到名稱
+            New-NetFirewallRule @fw -DisplayName ('VM Share Name' + $fwTag) -Protocol UDP -LocalPort 137, 5353, 5355 | Out-Null
+            # ping: VM_Share_Connect 找主機 IP 用
+            New-NetFirewallRule @fw @scope -DisplayName ('VM Share Ping' + $fwTag) -Protocol ICMPv4 -IcmpType 8 | Out-Null
+            Log-OK ('防火牆已替網卡「' + $hostAlias + '」加上規則')
+        } catch { Log-Err ('防火牆失敗: ' + $_.Exception.Message); $failed += '防火牆' }
 
         # 6. 產生 VM 端 bat + README (內容與 Host_Share v1.5 相同)
-        Log-Step '產生 VM 端 VM_Share_Connect_v1.5.bat / Update_Host_IP_v1.5.bat / README.txt'
+        Log-Step '產生 VM 端 VM_Share_Connect_v1.5.bat / Update_Host_IP_v1.5.bat / VM_Share_README.txt'
 
         $vmConnectBat = @"
 @echo off
@@ -669,16 +744,16 @@ net stop LanmanWorkstation /y >nul 2>&1
 net start LanmanWorkstation >nul 2>&1
 
 echo [5/7] Try connecting via host name: \\%HOST_NAME%\%SHARE_NAME% ...
-net use Z: \\%HOST_NAME%\%SHARE_NAME% /PERSISTENT:YES >nul 2>&1
+net use Z: \\%HOST_NAME%\%SHARE_NAME% /PERSISTENT:YES
 if not errorlevel 1 (
     echo     [+] Connected via host name
     goto CONN_OK
 )
 
-echo     [!] Name resolution failed, trying backup IP...
+echo     [!] Host name failed - see the error above. Trying backup IP...
 echo.
 echo [6/7] Try connecting via backup IP: \\%HOST_IP_BACKUP%\%SHARE_NAME% ...
-net use Z: \\%HOST_IP_BACKUP%\%SHARE_NAME% /PERSISTENT:YES >nul 2>&1
+net use Z: \\%HOST_IP_BACKUP%\%SHARE_NAME% /PERSISTENT:YES
 if not errorlevel 1 (
     echo     [+] Connected via backup IP
     echo     [!] WARN: Host name failed - consider running Update_Host_IP_v1.5.bat
@@ -693,7 +768,7 @@ set "DETECTED_IP="
 for /f "tokens=2 delims=[]" %%a in ('ping -n 1 -4 %HOST_NAME% 2^>nul ^| findstr /C:"["') do set "DETECTED_IP=%%a"
 if defined DETECTED_IP (
     echo     Detected host IP: %DETECTED_IP%
-    net use Z: \\%DETECTED_IP%\%SHARE_NAME% /PERSISTENT:YES >nul 2>&1
+    net use Z: \\%DETECTED_IP%\%SHARE_NAME% /PERSISTENT:YES
     if not errorlevel 1 (
         echo     [+] Connected via auto-detected IP
         goto CONN_OK
@@ -723,6 +798,11 @@ echo ============================================================
 echo [X] All connection attempts failed. Diagnosis:
 echo ============================================================
 echo.
+echo  0. Look at the "System error" number printed above:
+echo        53 / 67            : host not found, or share name wrong
+echo        5 / 86 / 1326      : host reached, but it wants a login
+echo        1272 or signature  : this VM blocks guest logon
+echo.
 echo  1. Can VM reach host?
 echo        ping %HOST_NAME%
 echo        ping %HOST_IP_BACKUP%
@@ -733,7 +813,7 @@ echo        and enter the new IP
 echo.
 echo  3. Check on host side:
 echo        - SMB share exists?  (PowerShell: Get-SmbShare)
-echo        - Firewall blocking? (File and Printer Sharing rule)
+echo        - Firewall blocking? (rules named "VM Share ...")
 echo.
 echo  4. Verify share visible from VM:
 echo        net view \\%HOST_NAME%
@@ -823,8 +903,13 @@ exit /b 0
 - 共享網址   : \\$hostName\$shareName  (推薦)
 - 備援網址   : \\$hostIp\$shareName    (主機 IP 變動就會失效)
 - 權限模式   : $modeName
-- NTFS 權限  : Everyone V
-- 密碼保護   : 已關閉 V
+- NTFS 權限  : Everyone $modeName
+- 防火牆     : 本工具替網卡「$hostAlias」的本地子網路加了規則(VM 換接別的網卡時,要重跑並選那張)
+               Windows 在建立共享時,也可能自己啟用內建的「檔案及印表機共用」規則,
+               那些規則不限這張網卡,本工具不會更動它們
+               選 Default Switch 時,規則是照主機位址限制 (172.16-31.x 或 192.168.x),
+               主機的家用/公司網路若也在這範圍,同網段的電腦也連得到
+- 密碼保護   : 本工具不會更改;VM 連線時若要求登入,請輸入主機的帳號密碼
 
 ## VM 端使用方式
 1. 開啟 VM
@@ -840,12 +925,19 @@ VM 端用系統管理員身份執行 Update_Host_IP_v1.5.bat,輸入主機當下 
 
 ## 移除共享(主機端以系統管理員 PowerShell)
     Remove-SmbShare -Name $shareName -Force
+    Remove-NetFirewallRule -Group 'VM Share Folder'
+    icacls "$sharePath" /remove:g Everyone /T
+最後一行會移除 Everyone 的資料夾權限,原本就有的 Everyone 權限也會一起移除,不需要就不要跑。
+Windows 內建的「檔案及印表機共用」規則不會被移除,其他共享可能還在用。
 "@
-        Set-Content -Path (Join-Path $sharePath 'README.txt') -Value $readme -Encoding UTF8
+        Set-Content -Path (Join-Path $sharePath 'VM_Share_README.txt') -Value $readme -Encoding UTF8
 
         Log-OK ('VM 端檔案已寫入: ' + $sharePath)
         Log ''
+        if ($failed.Count -gt 0) { Log-Err ('共享已建立,但有步驟失敗: ' + ($failed -join '、') + '。VM 可能連不上,請看上面的錯誤'); return }
         Log-OK ('共享建立完成! 推薦網址 \\{0}\{1}  備援 \\{2}\{1}' -f $hostName, $shareName, $hostIp)
+        Log-OK ('已開放網卡: ' + $hostAlias + '  (只有接這張的 VM 確定連得到;接別張的要選那張再按一次)')
+        Log-Info 'Windows 也可能自己啟用內建的檔案共用規則,本工具不會更動它們'
         Log-Info '下一步: 把共享資料夾裡的 VM_Share_Connect_v1.5.bat 拿到 VM 內以系統管理員執行,'
         Log-Info '        第一次跑完重開 VM 一次,之後檔案總管就有 Z: 槽。'
     } catch {
@@ -872,3 +964,4 @@ if ($SelfTest) {
 }
 
 [void]$form.ShowDialog()
+exit $script:GuiExit

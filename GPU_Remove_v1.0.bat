@@ -114,11 +114,13 @@ W-OK 'Hyper-V 模組 OK'
 #  1. 選擇目標 VM
 # =========================================================
 if ($VMName) {
-    $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
-    if (-not $vm) {
-        W-Err ('找不到 VM: ' + $VMName)
+    # 精確比對 (Get-VM -Name 會吃萬用字元),必須剛好 1 台
+    $vmHits = @(Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $VMName })
+    if ($vmHits.Count -ne 1) {
+        W-Err ('"' + $VMName + '" 對到 ' + $vmHits.Count + ' 台 VM (必須剛好 1 台)')
         exit 1
     }
+    $vm = $vmHits[0]
 } else {
     W-Step '選擇目標 VM'
     $vms = @(Get-VM | Where-Object { $_.Generation -eq 2 } | Sort-Object Name)
@@ -130,7 +132,7 @@ if ($VMName) {
     Write-Host 'Gen 2 VM 清單 (GPU 欄 = 現有 GPU 分區介面卡數):' -ForegroundColor White
     for ($i = 0; $i -lt $vms.Count; $i++) {
         $v = $vms[$i]
-        $gpuN = @(Get-VMGpuPartitionAdapter -VMName $v.Name -ErrorAction SilentlyContinue).Count
+        $gpuN = @(Get-VMGpuPartitionAdapter -VM $v -ErrorAction SilentlyContinue).Count
         $color = if ($gpuN -gt 0) { 'Green' } else { 'Gray' }
         Write-Host ('  [{0}] {1,-30} ({2})  GPU: {3}' -f ($i + 1), $v.Name, $v.State, $gpuN) -ForegroundColor $color
     }
@@ -148,12 +150,21 @@ W-OK ('已選擇: ' + $vmName)
 # =========================================================
 #  2. 確認 VM 已關機 (移除分區與掛 VHDX 都需要)
 # =========================================================
+if ([string]$vm.State -like '*Saved') {
+    W-Err 'VM 目前是「已儲存」狀態,無法修改設定。請先啟動 VM,在 VM 內正常關機後再跑一次 (本工具不會捨棄已儲存的狀態)'
+    exit 1
+}
 if ($vm.State -ne 'Off') {
     Write-Host ''
     W-Warn ('VM 目前狀態: ' + $vm.State + '  本操作需要 VM 關機。')
     if (Ask-YN '要立即關機嗎?') {
         W-Step ('關閉 ' + $vmName)
-        Stop-VM -Name $vmName -Force -ErrorAction Stop
+        Stop-VM -VM $vm -Force -ErrorAction Stop
+        $vm = Get-VM -Id $vm.Id
+        if ($vm.State -ne 'Off') {
+            W-Err ('VM 沒有關機成功 (目前狀態: ' + $vm.State + '),未做任何變更')
+            exit 1
+        }
         W-OK '已關機'
     } else {
         W-Err '取消操作'
@@ -165,13 +176,13 @@ if ($vm.State -ne 'Off') {
 #  3. 移除 GPU 分區介面卡
 # =========================================================
 W-Title '移除 GPU 分區介面卡'
-$adapters = @(Get-VMGpuPartitionAdapter -VMName $vmName -ErrorAction SilentlyContinue)
+$adapters = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue)
 if ($adapters.Count -eq 0) {
     W-Info '此 VM 沒有 GPU 分區介面卡,略過'
 } else {
     foreach ($a in $adapters) {
         W-Step ('移除分區介面卡 Id: ' + $a.Id)
-        Remove-VMGpuPartitionAdapter -VMName $vmName -AdapterId $a.Id -ErrorAction Stop
+        Remove-VMGpuPartitionAdapter -VM $vm -AdapterId $a.Id -ErrorAction Stop
     }
     W-OK ('已移除 ' + $adapters.Count + ' 個 GPU 分區介面卡')
 }
@@ -181,9 +192,9 @@ if ($adapters.Count -eq 0) {
 # =========================================================
 W-Step '還原 MMIO / Cache 參數 (Low 128MB / High 512MB / Cache=False)'
 try {
-    Set-VM -Name $vmName -GuestControlledCacheTypes $false
-    Set-VM -Name $vmName -LowMemoryMappedIoSpace $DEFAULT_MMIO_LOW
-    Set-VM -Name $vmName -HighMemoryMappedIoSpace $DEFAULT_MMIO_HIGH
+    Set-VM -VM $vm -GuestControlledCacheTypes $false
+    Set-VM -VM $vm -LowMemoryMappedIoSpace $DEFAULT_MMIO_LOW
+    Set-VM -VM $vm -HighMemoryMappedIoSpace $DEFAULT_MMIO_HIGH
     W-OK 'MMIO / Cache 已還原為預設值'
 } catch { W-Err ('失敗: ' + $_.Exception.Message) }
 
@@ -191,79 +202,139 @@ try {
 #  5. (可選) 掛載 VHDX 清理 NVIDIA 驅動檔
 # =========================================================
 $doClean = $false
+$cleanFailed = $false
 if (-not $SkipDriverClean) {
     Write-Host ''
     W-Warn '接下來可以掛載 VHDX,清掉當初複製進 VM 的 NVIDIA 驅動檔:'
     W-Info '  - Windows\System32\HostDriverStore\FileRepository\nv* 整包'
-    W-Info '  - System32 / SysWOW64 攤平的 nv*.dll / nv*.exe'
-    W-Info '  - System32\drivers 的 nv*.sys'
+    W-Info '  - System32 / SysWOW64 / drivers 攤平的 nv* 檔,只刪能確認屬於 NVIDIA 顯示驅動的'
+    W-Info '  - 無法確認的與 Windows 內建檔 (nvraid / nvstor 等) 一律保留'
     W-Info '不清也可以正常運作,只是 VHDX 會留幾百 MB 的無用驅動檔。'
     $doClean = Ask-YN '要清理 VHDX 內的 NVIDIA 驅動檔嗎?'
 }
 
 if ($doClean) {
     W-Title 'VHDX 掛載 + 驅動清理'
-    $hdd = Get-VMHardDiskDrive -VMName $vmName | Select-Object -First 1
-    if (-not $hdd) {
+    $hdds = @(Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path })
+    if ($hdds.Count -eq 0) {
         W-Warn '這個 VM 沒有掛 VHDX,略過清理'
     } else {
-        $vhdPath = $hdd.Path
-        W-Info ('VHDX 路徑: ' + $vhdPath)
-
+        $vhdPath = $null
         $mountedDisk = $null
         $vmDrive = $null
         try {
-            W-Step '掛載 VHDX'
-            $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
-            Start-Sleep -Seconds 2
-            $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
-            if ($parts.Count -eq 0) { throw '找不到可掛載的分區' }
-            $sysPart = $parts[0]
-            if (-not $sysPart.DriveLetter) {
-                Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
-                Start-Sleep -Seconds 1
-                $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+            # 逐顆找含 Windows\System32 的系統碟;不是的就卸載換下一顆
+            foreach ($hdd in $hdds) {
+                $vhdPath = $hdd.Path
+                W-Step ('掛載 VHDX: ' + $vhdPath)
+                try {
+                    $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
+                } catch {
+                    W-Warn ('掛載失敗: ' + $_.Exception.Message)
+                    continue
+                }
+                try {
+                    Start-Sleep -Seconds 2
+                    $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
+                    if ($parts.Count -eq 0) { throw '找不到可掛載的分區' }
+                    $sysPart = $parts[0]
+                    if (-not $sysPart.DriveLetter) {
+                        Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
+                        Start-Sleep -Seconds 1
+                        $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+                    }
+                    $drive = $sysPart.DriveLetter + ':'
+                    if (-not (Test-Path (Join-Path $drive 'Windows\System32'))) {
+                        throw ('找不到 ' + $drive + '\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
+                    }
+                    $vmDrive = $drive
+                    W-OK ('VHDX 已掛載到 ' + $vmDrive)
+                    break
+                } catch {
+                    W-Warn ('不使用這顆磁碟: ' + $_.Exception.Message)
+                }
+                Dismount-VHD -Path $vhdPath -ErrorAction Stop
+                $mountedDisk = $null
             }
-            $vmDrive = $sysPart.DriveLetter + ':'
-            W-OK ('VHDX 已掛載到 ' + $vmDrive)
+            if (-not $vmDrive) { throw '這個 VM 的磁碟都找不到 Windows 系統碟' }
 
-            if (-not (Test-Path (Join-Path $vmDrive 'Windows\System32'))) {
-                throw ('找不到 ' + $vmDrive + '\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
-            }
-
-            # 5a. HostDriverStore 內 nv* 整包刪除
+            # 5a. 先列出「確定屬於 NVIDIA 顯示驅動」的檔名,只有名單內的攤平檔才刪:
+            #     顯示套件 (含 nvoglv64.dll / nvlddmkm.sys) 內的檔案 + 該套件 INF 提到的 nv* 檔 +
+            #     Host_Master 會另外補搬的 runtime
             $hds = Join-Path $vmDrive 'Windows\System32\HostDriverStore\FileRepository'
-            $hdsRemoved = 0
-            if (Test-Path $hds) {
-                Get-ChildItem $hds -Filter 'nv*' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                    W-Step ('刪除 HostDriverStore: ' + $_.Name)
-                    Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                    $hdsRemoved++
-                }
-                # FileRepository 清空後把空殼一起收掉
-                if (-not (Get-ChildItem $hds -Force -ErrorAction SilentlyContinue)) {
-                    Remove-Item (Join-Path $vmDrive 'Windows\System32\HostDriverStore') -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
-            W-OK ('HostDriverStore 已刪除 ' + $hdsRemoved + ' 個 nv* 資料夾')
-
-            # 5b. 攤平檔案清除 (只刪 nv* 開頭,不碰其他系統檔)
-            $targets = @(
-                @{ Dir = (Join-Path $vmDrive 'Windows\System32');         Filters = @('nv*.dll','nv*.exe') }
-                @{ Dir = (Join-Path $vmDrive 'Windows\SysWOW64');         Filters = @('nv*.dll') }
-                @{ Dir = (Join-Path $vmDrive 'Windows\System32\drivers'); Filters = @('nv*.sys') }
-            )
-            $flatRemoved = 0
-            foreach ($t in $targets) {
-                if (-not (Test-Path $t.Dir)) { continue }
-                foreach ($f in $t.Filters) {
-                    Get-ChildItem $t.Dir -Filter $f -File -ErrorAction SilentlyContinue | ForEach-Object {
-                        Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
-                        $flatRemoved++
+            $driverNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($n in @('nvoglv64.dll','nvoglv32.dll','nvlddmkm.sys','nvldumdx.dll','nvapi64.dll','nvapi.dll',
+                             'nvcuda.dll','nvcompiler.dll','nvfatbinaryLoader.dll','nvptxJitCompiler.dll','nvcudadebugger.dll',
+                             'nvopencl.dll','nvcuvid.dll','nvencodeapi64.dll','nvencodeapi.dll','NvFBC64.dll','NvFBC.dll')) { [void]$driverNames.Add($n) }
+            $hdsPkgs = @()
+            if (Test-Path $hds) { $hdsPkgs = @(Get-ChildItem $hds -Filter 'nv*' -Directory) }
+            foreach ($pkg in $hdsPkgs) {
+                $pkgFiles = @(Get-ChildItem -LiteralPath $pkg.FullName -Recurse -File)
+                if (-not ($pkgFiles | Where-Object { $_.Name -eq 'nvoglv64.dll' -or $_.Name -eq 'nvlddmkm.sys' })) { continue }
+                foreach ($pf in $pkgFiles) {
+                    [void]$driverNames.Add($pf.Name)
+                    if ($pf.Extension -eq '.inf') {
+                        $infText = [string](Get-Content -LiteralPath $pf.FullName -Raw)
+                        foreach ($m in [regex]::Matches($infText, '(?i)\b(nv[\w\-]+\.(?:dll|sys|exe))\b')) { [void]$driverNames.Add($m.Value) }
                     }
                 }
             }
-            W-OK ('攤平驅動檔已刪除 ' + $flatRemoved + ' 個 (nv*.dll / nv*.exe / nv*.sys)')
+            # Windows 內建檔,絕對不刪 (nvraid / nvstor 也標示 NVIDIA,不能只看公司名)
+            $inboxNames = @('nvraid.sys','nvstor.sys','nvstor64.sys','nvdimm.sys','nvmedisk.sys','nvagent.dll','nvspinfo.exe')
+
+            # 5b. 攤平檔案清除 (在名單內、公司名是 NVIDIA、又不是內建檔才刪)
+            $targets = @(
+                @{ Dir = (Join-Path $vmDrive 'Windows\System32');         Exts = @('.dll','.exe') }
+                @{ Dir = (Join-Path $vmDrive 'Windows\SysWOW64');         Exts = @('.dll') }
+                @{ Dir = (Join-Path $vmDrive 'Windows\System32\drivers'); Exts = @('.sys') }
+            )
+            $flatRemoved = 0
+            $flatFailed = 0
+            $flatKept = @()
+            foreach ($t in $targets) {
+                if (-not (Test-Path $t.Dir)) { continue }
+                foreach ($fi in @(Get-ChildItem $t.Dir -Filter 'nv*' -File -ErrorAction SilentlyContinue)) {
+                    if ($t.Exts -notcontains $fi.Extension) { continue }
+                    if ($inboxNames -contains $fi.Name) { continue }
+                    if (-not $driverNames.Contains($fi.Name) -or $fi.VersionInfo.CompanyName -notmatch 'NVIDIA') {
+                        $flatKept += $fi.Name
+                        continue
+                    }
+                    try {
+                        Remove-Item -LiteralPath $fi.FullName -Force -ErrorAction Stop
+                        $flatRemoved++
+                    } catch {
+                        $flatFailed++
+                        W-Warn ('  刪不掉: ' + $fi.FullName + ' - ' + $_.Exception.Message)
+                    }
+                }
+            }
+            W-OK ('攤平驅動檔已刪除 ' + $flatRemoved + ' 個,失敗 ' + $flatFailed + ' 個')
+            if ($flatKept.Count -gt 0) { W-Info ('無法確認屬於 NVIDIA 顯示驅動,保留 ' + $flatKept.Count + ' 個: ' + ($flatKept -join ', ')) }
+
+            # HostDriverStore 內 nv* 整包刪除 (放在攤平檔之後:有攤平檔刪不掉時先留著,重跑才認得出檔名)
+            $hdsRemoved = 0
+            $hdsFailed = 0
+            if ($flatFailed -gt 0) {
+                W-Warn '有攤平檔刪不掉,先保留 HostDriverStore 的 nv* 資料夾,重跑時才能辨識'
+            } else {
+                foreach ($pkg in $hdsPkgs) {
+                    W-Step ('刪除 HostDriverStore: ' + $pkg.Name)
+                    try {
+                        Remove-Item -LiteralPath $pkg.FullName -Recurse -Force -ErrorAction Stop
+                        $hdsRemoved++
+                    } catch {
+                        $hdsFailed++
+                        W-Warn ('  刪不掉: ' + $pkg.Name + ' - ' + $_.Exception.Message)
+                    }
+                }
+                # FileRepository 清空後把空殼一起收掉
+                if ((Test-Path $hds) -and @(Get-ChildItem $hds -Force).Count -eq 0) {
+                    Remove-Item (Join-Path $vmDrive 'Windows\System32\HostDriverStore') -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                W-OK ('HostDriverStore 已刪除 ' + $hdsRemoved + ' 個 nv* 資料夾,失敗 ' + $hdsFailed + ' 個')
+            }
+            if ($flatFailed -gt 0 -or $hdsFailed -gt 0) { $cleanFailed = $true }
 
             # 5c. 自我檢查:關鍵檔案應該都不在了
             W-Step '自我檢查 (以下應全部為「已清除」)'
@@ -271,7 +342,7 @@ if ($doClean) {
                 (Join-Path $vmDrive 'Windows\System32\nvoglv64.dll'),
                 (Join-Path $vmDrive 'Windows\System32\drivers\nvlddmkm.sys'),
                 (Join-Path $vmDrive 'Windows\System32\nvcuda.dll'),
-                (Join-Path $vmDrive 'Windows\System32\HostDriverStore')
+                (Join-Path $vmDrive 'Windows\System32\HostDriverStore\FileRepository\nv*')
             )
             $leftover = 0
             foreach ($c in $checks) {
@@ -283,9 +354,11 @@ if ($doClean) {
                 }
             }
             if ($leftover -gt 0) {
+                $cleanFailed = $true
                 W-Warn ('有 ' + $leftover + ' 項未清乾淨 (可能被鎖定),可重跑一次本工具')
             }
         } catch {
+            $cleanFailed = $true
             W-Err ('VHDX 清理失敗: ' + $_.Exception.Message)
         } finally {
             if ($mountedDisk) {
@@ -294,8 +367,9 @@ if ($doClean) {
                     Dismount-VHD -Path $vhdPath -ErrorAction Stop
                     W-OK '卸載完成'
                 } catch {
+                    $cleanFailed = $true
                     W-Err ('卸載失敗(可能被佔用): ' + $_.Exception.Message)
-                    W-Info '請關閉檔案總管視窗後手動執行: Dismount-VHD -Path "' + $vhdPath + '"'
+                    W-Info ('請關閉檔案總管視窗後手動執行: Dismount-VHD -Path "' + $vhdPath + '"')
                 }
             }
         }
@@ -307,14 +381,14 @@ if ($doClean) {
 # =========================================================
 #  6. 結尾
 # =========================================================
-W-Title '完成 - GPU-PV 直通已移除'
-$vmNow = Get-VM -Name $vmName
-$gpuLeft = @(Get-VMGpuPartitionAdapter -VMName $vmName -ErrorAction SilentlyContinue).Count
+if ($cleanFailed) { W-Title '未完全完成 - VHDX 清理或卸載有失敗,請看上面的訊息' } else { W-Title '完成 - GPU-PV 直通已移除' }
+$vmNow = Get-VM -Id $vm.Id
+$gpuLeft = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue).Count
 W-Info ('名稱           : ' + $vmNow.Name)
 W-Info ('狀態           : ' + $vmNow.State)
 W-Info ('GPU 分區介面卡 : ' + $gpuLeft + ' 個 (應為 0)')
-W-Info ('LowMMIO        : {0:N0} MB (預設 128)' -f ((Get-VM -Name $vmName).LowMemoryMappedIoSpace / 1MB))
-W-Info ('HighMMIO       : {0:N0} MB (預設 512)' -f ((Get-VM -Name $vmName).HighMemoryMappedIoSpace / 1MB))
+W-Info ('LowMMIO        : {0:N0} MB (預設 128)' -f ((Get-VM -Id $vm.Id).LowMemoryMappedIoSpace / 1MB))
+W-Info ('HighMMIO       : {0:N0} MB (預設 512)' -f ((Get-VM -Id $vm.Id).HighMemoryMappedIoSpace / 1MB))
 
 Write-Host ''
 Write-Host '說明:' -ForegroundColor Yellow
@@ -324,4 +398,4 @@ Write-Host '  3. 動態記憶體 / 檢查點 / AutomaticStopAction 未還原 (�
 Write-Host '  4. 想重新啟用 GPU-PV,跑 Host_Master_v1.7.bat 即可'
 Write-Host ''
 
-if ($gpuLeft -eq 0) { exit 0 } else { exit 1 }
+if ($gpuLeft -eq 0 -and -not $cleanFailed) { exit 0 } else { exit 1 }

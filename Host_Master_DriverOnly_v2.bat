@@ -216,9 +216,10 @@ $VendorProfiles = @{
             @{ Name = 'nvldumdx.dll (User Mode Driver)';    Rel = 'Windows\System32\nvldumdx.dll';          Critical = $true  }
             @{ Name = 'nvapi64.dll (NVAPI)';                Rel = 'Windows\System32\nvapi64.dll';           Critical = $false }
             @{ Name = 'nvcuda.dll (CUDA Driver API)';       Rel = 'Windows\System32\nvcuda.dll';            Critical = $true  }
-            @{ Name = 'nvcompiler.dll (NVRTC)';             Rel = 'Windows\System32\nvcompiler.dll';        Critical = $true  }
-            @{ Name = 'nvfatbinaryLoader.dll';              Rel = 'Windows\System32\nvfatbinaryLoader.dll'; Critical = $true  }
-            @{ Name = 'nvptxJitCompiler.dll';               Rel = 'Windows\System32\nvptxJitCompiler.dll';  Critical = $true  }
+            # 以下 3 個現行 NVIDIA 驅動已不再放進 System32,缺了只警告
+            @{ Name = 'nvcompiler.dll (NVRTC)';             Rel = 'Windows\System32\nvcompiler.dll';        Critical = $false }
+            @{ Name = 'nvfatbinaryLoader.dll';              Rel = 'Windows\System32\nvfatbinaryLoader.dll'; Critical = $false }
+            @{ Name = 'nvptxJitCompiler.dll';               Rel = 'Windows\System32\nvptxJitCompiler.dll';  Critical = $false }
         )
         VerCheckFiles = @(
             @{ Name = 'System32\drivers\nvlddmkm.sys'; VmRel = 'Windows\System32\drivers\nvlddmkm.sys'; SrcKey = 'nvlddmkm.sys' }
@@ -293,26 +294,52 @@ if ($pgpus.Count -eq 0) {
     W-Err '找不到任何可分割 GPU (Msvm_PartitionableGpu 回傳空);主機顯示卡驅動可能不支援 GPU-PV 或未安裝'
     exit 1
 }
-if ($pgpus.Count -gt 1) {
-    W-Warn ('主機有 ' + $pgpus.Count + ' 張可分割 GPU,本工具只處理第一張:')
-    foreach ($pg in $pgpus) { W-Info ('  ' + $pg.Name) }
+# 把分割區路徑 (\\?\PCI#VEN_..#..#{GUID}\GPUPARAV) 轉成裝置執行個體路徑 (PCI\VEN_..\..),用來對到「同一張」主機顯示卡
+function Get-PnpIdFromPath([string]$path) {
+    $m = [regex]::Match($path, '(PCI)#([^#]+)#([^#]+)', 'IgnoreCase')
+    if (-not $m.Success) { return '' }
+    return (($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value) -join '\').ToUpper()
 }
-$pgpu = $pgpus[0]
-$venMatch = [regex]::Match($pgpu.Name, 'VEN_([0-9A-Fa-f]{4})')
-if (-not $venMatch.Success) {
-    W-Err ('無法從 PNP 路徑解析 VEN_xxxx: ' + $pgpu.Name)
+$dispDrivers = @()
+try { $dispDrivers = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceClass -eq 'DISPLAY' }) } catch {}
+
+# 只留本工具支援的廠牌 (NVIDIA / AMD);Intel 內顯排在第一張也不影響
+$gpuChoices = @()
+foreach ($pg in $pgpus) {
+    $venMatch = [regex]::Match([string]$pg.Name, 'VEN_([0-9A-Fa-f]{4})')
+    $v = if ($venMatch.Success) { $venMatch.Groups[1].Value.ToUpper() } else { '' }
+    $label = if (-not $v) { '無法辨識廠牌' } elseif ($vendorIdMap.ContainsKey($v)) { $vendorIdMap[$v] } else { 'VEN_' + $v }
+    $pnpId = Get-PnpIdFromPath $pg.Name
+    $drv = $dispDrivers | Where-Object { $pnpId -and $_.DeviceID -eq $pnpId } | Select-Object -First 1
+    if ($drv) { $label += '  ' + $drv.DeviceName }
+    if ($VendorProfiles.ContainsKey($v)) {
+        $gpuChoices += [PSCustomObject]@{ Gpu = $pg; VenId = $v; Label = $label; Driver = $drv }
+    } else {
+        W-Info ('  不支援,略過: ' + $label + '  (' + $pg.Name + ')')
+    }
+}
+if ($gpuChoices.Count -eq 0) {
+    W-Err '主機的可分割 GPU 沒有本工具支援的廠牌 (只支援 NVIDIA / AMD)'
     exit 1
 }
-$venId = $venMatch.Groups[1].Value.ToUpper()
-if (-not $vendorIdMap.ContainsKey($venId)) {
-    W-Err ('無法辨識的顯卡廠牌 VEN_' + $venId + ' (' + $pgpu.Name + ')')
-    exit 1
+$gpuPick = $gpuChoices[0]
+if ($gpuChoices.Count -gt 1) {
+    # 有多張可用時一定要使用者自己選 (-Yes 也不代選),選錯卡 = 搬錯驅動
+    W-Warn ('主機有 ' + $gpuChoices.Count + ' 張支援的可分割 GPU,請選擇要給 VM 用的那張:')
+    for ($i = 0; $i -lt $gpuChoices.Count; $i++) {
+        Write-Host ('  [{0}] {1}' -f ($i + 1), $gpuChoices[$i].Label)
+        W-Info ('      ' + $gpuChoices[$i].Gpu.Name)
+    }
+    $rawGpu = Read-Host '請輸入 GPU 編號'
+    if ($rawGpu -notmatch '^\d{1,3}$' -or [int]$rawGpu -lt 1 -or [int]$rawGpu -gt $gpuChoices.Count) {
+        W-Err '無效的編號'
+        exit 1
+    }
+    $gpuPick = $gpuChoices[[int]$rawGpu - 1]
 }
+$pgpu = $gpuPick.Gpu
+$venId = $gpuPick.VenId
 $vendorName = $vendorIdMap[$venId]
-if (-not $VendorProfiles.ContainsKey($venId)) {
-    W-Err ('偵測到 ' + $vendorName + ' 顯卡 (VEN_' + $venId + '),但本工具目前不支援此廠牌 (只支援 NVIDIA / AMD)')
-    exit 1
-}
 $vp = $VendorProfiles[$venId]
 W-OK ('可分割 GPU 廠牌: ' + $vendorName + '  (' + $pgpu.Name + ')')
 
@@ -320,7 +347,9 @@ W-OK ('可分割 GPU 廠牌: ' + $vendorName + '  (' + $pgpu.Name + ')')
 $hostGpu = $null
 $hostVer = $null
 try {
-    $hostGpu = Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -eq 'DISPLAY' -and $_.DeviceName -match $vp.NameMatch } | Select-Object -First 1
+    # 優先用「選中的那張卡」對到的裝置;對不到才退回名稱比對
+    $hostGpu = $gpuPick.Driver
+    if (-not $hostGpu) { $hostGpu = $dispDrivers | Where-Object { $_.DeviceName -match $vp.NameMatch } | Select-Object -First 1 }
     if ($hostGpu -and $hostGpu.DriverVersion) { $hostVer = [version]$hostGpu.DriverVersion }
 } catch {}
 if ($hostGpu) {
@@ -380,11 +409,82 @@ if ($withVer.Count -eq 0) {
     W-Err ('所有含 ' + $vp.DisplayMarker + ' 的套件都讀不到版本,無法判定最新版')
     exit 1
 }
-$chosenDisplay = $withVer | Sort-Object DisplayVer -Descending | Select-Object -First 1
-W-OK ('選用主顯示套件: ' + $chosenDisplay.Name + '  (版本 ' + $chosenDisplay.DisplayVer + ')')
-$skippedDisplay = @($displayPkgs | Where-Object { $_.Name -ne $chosenDisplay.Name })
+
+# 找出主機顯示卡「實際掛載」的 INF 對應到 FileRepository 的哪個資料夾 (同 v1.3)。
+# GPU-PV 的 VM 是照這個資料夾名去 HostDriverStore 找檔,名字對不上就是 Code 43。
+W-Step '查主機顯示卡實際掛載的 INF'
+$activeInf = $null        # oemNN.inf
+$activeFolderName = $null # FileRepository 資料夾名
+if ($hostGpu -and $hostGpu.InfName) { $activeInf = $hostGpu.InfName }
+if ($activeInf) {
+    # 方法 1:DISM cmdlet,OriginalFileName 直接是 FileRepository 內的完整路徑
+    try {
+        $wd = Get-WindowsDriver -Online -ErrorAction Stop | Where-Object { $_.Driver -eq $activeInf } | Select-Object -First 1
+        if ($wd -and $wd.OriginalFileName) {
+            $activeFolderName = Split-Path (Split-Path $wd.OriginalFileName -Parent) -Leaf
+        }
+    } catch {
+        W-Warn ('Get-WindowsDriver 失敗 (改用 pnputil): ' + $_.Exception.Message)
+    }
+    # 方法 2:pnputil /enum-drivers,找 Published Name = oemNN.inf 的那段,取 Original Name
+    if (-not $activeFolderName) {
+        try {
+            $lines = @(& pnputil.exe /enum-drivers 2>$null)
+            $origName = $null
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match ('^\S.*:\s*' + [regex]::Escape($activeInf) + '\s*$')) {
+                    for ($j = $i + 1; $j -lt [Math]::Min($i + 6, $lines.Count); $j++) {
+                        if ($lines[$j] -match '^\S.*:\s*(\S+\.inf)\s*$') { $origName = $Matches[1]; break }
+                    }
+                    break
+                }
+            }
+            if ($origName) {
+                # 同一個 INF 名可能有新舊多個資料夾,剛好一個才採用,否則退回版本比對
+                $stem = [System.IO.Path]::GetFileNameWithoutExtension($origName)
+                $hit = @($withVer | Where-Object { $_.Name -like ($stem + '.inf_amd64_*') })
+                if ($hit.Count -eq 1) { $activeFolderName = $hit[0].Name }
+            }
+        } catch {
+            W-Warn ('pnputil 反查失敗: ' + $_.Exception.Message)
+        }
+    }
+}
+if ($activeFolderName) {
+    W-OK ('主機掛載 ' + $activeInf + ' -> ' + $activeFolderName)
+} else {
+    W-Warn '查不到主機實際掛載哪個套件資料夾,退回版本比對'
+}
+
+# 挑一個:①主機實際掛載的那包 ②版本 = 主機現用 ③否則最高版
+$chosenDisplay = $null
+$pickReason = ''
+if ($activeFolderName) {
+    $chosenDisplay = $withVer | Where-Object { $_.Name -eq $activeFolderName } | Select-Object -First 1
+    if ($chosenDisplay) {
+        $pickReason = '主機實際掛載 ' + $activeInf
+    } else {
+        W-Warn ('主機掛載的資料夾 ' + $activeFolderName + ' 不在主顯示套件清單內,退回版本比對')
+    }
+}
+if (-not $chosenDisplay -and $hostVer) {
+    $chosenDisplay = $withVer | Where-Object { $_.DisplayVer -eq $hostVer } | Select-Object -First 1
+    if ($chosenDisplay) { $pickReason = '版本 = 主機現用 ' + $hostVer }
+}
+if (-not $chosenDisplay) {
+    $chosenDisplay = $withVer | Sort-Object DisplayVer -Descending | Select-Object -First 1
+    $pickReason = '取最高版'
+}
+W-OK ('選用主顯示套件: ' + $chosenDisplay.Name + '  (版本 ' + $chosenDisplay.DisplayVer + ',' + $pickReason + ')')
+# 同版本的其他主顯示套件也搬進 HostDriverStore (不攤平),主機不論指哪包都對得上 (同 v1.3)
+$extraSameVer = @($withVer | Where-Object { $_.Name -ne $chosenDisplay.Name -and $_.DisplayVer -eq $chosenDisplay.DisplayVer })
+foreach ($e in $extraSameVer) {
+    W-Info ('  同版本主顯示套件,一併搬進 HostDriverStore (不攤平): ' + $e.Name)
+}
+$extraNames = @($extraSameVer | ForEach-Object { $_.Name })
+$skippedDisplay = @($displayPkgs | Where-Object { $_.Name -ne $chosenDisplay.Name -and $extraNames -notcontains $_.Name })
 foreach ($s in $skippedDisplay) {
-    W-Info ('  略過舊版主顯示套件: ' + $s.Name + '  [' + $s.DisplayVer + ']')
+    W-Info ('  略過其他版本的主顯示套件: ' + $s.Name + '  [' + $s.DisplayVer + ']')
 }
 if ($hostVer -and $chosenDisplay.DisplayVer -and ($hostVer -ne $chosenDisplay.DisplayVer)) {
     W-Warn ('選用套件版本 ' + $chosenDisplay.DisplayVer + ' 與主機現用版本 ' + $hostVer + ' 不同,搬進 VM 後可能與主機不符,請先確認主機驅動狀態')
@@ -478,7 +578,7 @@ if ($Preview) {
         $vmsP = @(Get-VM -ErrorAction Stop | Where-Object { $_.Generation -eq 2 } | Sort-Object Name)
         if ($vmsP.Count -eq 0) { W-Warn '找不到 Generation 2 VM' }
         foreach ($v in $vmsP) {
-            $n = @(Get-VMGpuPartitionAdapter -VMName $v.Name -ErrorAction SilentlyContinue).Count
+            $n = @(Get-VMGpuPartitionAdapter -VM $v -ErrorAction SilentlyContinue).Count
             W-Info ('  {0,-30} ({1})  GPU: {2}' -f $v.Name, $v.State, $n)
             if ($n -gt 1) {
                 W-Warn ('    ^ ' + $v.Name + ' 掛了 ' + $n + ' 個介面卡 (VM 內會看到重複顯示卡),正式跑會清成 1 個')
@@ -520,7 +620,7 @@ if ($VMName) {
     Write-Host 'Gen 2 VM 清單 (GPU 欄 = 現有 GPU 分區介面卡數):' -ForegroundColor White
     for ($i = 0; $i -lt $vms.Count; $i++) {
         $v = $vms[$i]
-        $gpuN = @(Get-VMGpuPartitionAdapter -VMName $v.Name -ErrorAction SilentlyContinue).Count
+        $gpuN = @(Get-VMGpuPartitionAdapter -VM $v -ErrorAction SilentlyContinue).Count
         $color = if ($v.State -eq 'Running') { 'Green' } else { 'Gray' }
         Write-Host ('  [{0}] {1,-30} ({2})  GPU: {3}' -f ($i + 1), $v.Name, $v.State, $gpuN) -ForegroundColor $color
     }
@@ -538,12 +638,21 @@ W-OK ('已選擇: ' + $vmName)
 # =========================================================
 #  2. 確認 VM 已關機 (GPU-PV 設定與掛載 VHDX 都需要)
 # =========================================================
+if ([string]$vm.State -like '*Saved') {
+    W-Err 'VM 目前是「已儲存」狀態,無法修改設定。請先啟動 VM,在 VM 內正常關機後再跑一次 (本工具不會捨棄已儲存的狀態)'
+    exit 1
+}
 if ($vm.State -ne 'Off') {
     Write-Host ''
     W-Warn ('VM 目前狀態: ' + $vm.State + '  本操作需要 VM 關機。')
     if (Ask-YN '要立即關機嗎?') {
         W-Step ('關閉 ' + $vmName)
-        Stop-VM -Name $vmName -Force -ErrorAction Stop
+        Stop-VM -VM $vm -Force -ErrorAction Stop
+        $vm = Get-VM -Id $vm.Id
+        if ($vm.State -ne 'Off') {
+            W-Err ('VM 沒有關機成功 (目前狀態: ' + $vm.State + '),未做任何變更')
+            exit 1
+        }
         W-OK '已關機'
     } else {
         W-Err '取消操作'
@@ -552,23 +661,41 @@ if ($vm.State -ne 'Off') {
 }
 
 # 檢查 checkpoint - GPU-PV + checkpoint 會衝突
-$cps = @(Get-VMCheckpoint -VMName $vmName -ErrorAction SilentlyContinue)
+$cps = @(Get-VMCheckpoint -VM $vm -ErrorAction SilentlyContinue)
+$keepCps = $false
 if ($cps.Count -gt 0) {
     Write-Host ''
     W-Warn ('此 VM 有 ' + $cps.Count + ' 個檢查點。GPU-PV 建議關閉檢查點並刪除現有檢查點。')
     if (Ask-YN '要刪除所有檢查點嗎?') {
         $cps | ForEach-Object {
             W-Step ('刪除檢查點: ' + $_.Name)
-            Remove-VMCheckpoint -VMName $vmName -Name $_.Name -Confirm:$false
+            $_ | Remove-VMCheckpoint -Confirm:$false
         }
-        W-Step '等待檢查點合併...'
-        do {
-            Start-Sleep -Seconds 3
-            $status = (Get-VM -Name $vmName).Status
-        } while ($status -match 'Merging|Merge|Saving')
-        W-OK '檢查點清理完成'
+    } else {
+        $keepCps = $true
     }
 }
+# 一律確認磁碟已離開 .avhdx 才往下:Stop-VM 關機時會自己刪除自動檢查點,上面查不到檢查點也可能還在合併。
+# Status 是在地化文字,不能拿來比對,所以看磁碟路徑。使用者選擇保留的檢查點還在時不等 (等不到,直接用目前的差異磁碟)
+$mergeDeadline = (Get-Date).AddMinutes(60)
+$mergeShown = $false
+while ($true) {
+    Start-Sleep -Seconds 3
+    $cpLeft = @(Get-VMCheckpoint -VM $vm).Count
+    $avhdLeft = @(Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path -match '\.avhdx?$' }).Count
+    if ($cpLeft -eq 0 -and $avhdLeft -eq 0) { break }
+    if ($keepCps -and $cpLeft -gt 0) {
+        W-Warn ('保留 ' + $cpLeft + ' 個檢查點,驅動會搬進目前使用中的差異磁碟;之後若還原到檢查點,搬進去的驅動會消失,要重跑本工具')
+        break
+    }
+    if (-not $mergeShown) { W-Step '等待檢查點合併 (最多 60 分鐘)...'; $mergeShown = $true }
+    if ((Get-Date) -ge $mergeDeadline) {
+        W-Err '等了 60 分鐘磁碟仍是 .avhdx (檢查點未合併完成),停止。請在 Hyper-V 管理員確認合併結束後再跑一次'
+        W-Info '若 VM 沒有檢查點、這顆磁碟本來就是 .avhdx,請先在 Hyper-V 管理員手動合併'
+        exit 1
+    }
+}
+if ($mergeShown) { W-OK '檢查點合併完成' }
 
 # =========================================================
 #  3. 配置 VM 硬體以支援 GPU-PV
@@ -576,7 +703,7 @@ if ($cps.Count -gt 0) {
 W-Title '配置 VM 硬體'
 
 # CPU 核心數檢查
-$currentCores = (Get-VMProcessor -VMName $vmName).Count
+$currentCores = (Get-VMProcessor -VM $vm).Count
 $hostLogicalCpu = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
 W-Info ('VM 目前 CPU 核心: ' + $currentCores + ' 核 (主機共 ' + $hostLogicalCpu + ' 邏輯核心)')
 if ($currentCores -lt 4) {
@@ -584,7 +711,7 @@ if ($currentCores -lt 4) {
     Write-Host ('[!] VM 只有 ' + $currentCores + ' 核,3D 應用可能卡頓。建議 4 核起跳。') -ForegroundColor Yellow
     if (Ask-YN '要立即調整為 4 核嗎?') {
         try {
-            Set-VMProcessor -VMName $vmName -Count 4 -ErrorAction Stop
+            Set-VMProcessor -VM $vm -Count 4 -ErrorAction Stop
             W-OK 'CPU 已設為 4 核'
         } catch { W-Err ('CPU 設定失敗: ' + $_.Exception.Message) }
     }
@@ -592,31 +719,31 @@ if ($currentCores -lt 4) {
 
 W-Step '停用動態記憶體'
 try {
-    Set-VMMemory -VMName $vmName -DynamicMemoryEnabled $false -ErrorAction Stop
+    Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -ErrorAction Stop
     W-OK '動態記憶體已停用'
 } catch { W-Err ('失敗: ' + $_.Exception.Message) }
 
 W-Step '停用自動檢查點'
 try {
-    Set-VM -Name $vmName -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
+    Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
     W-OK '檢查點已關閉'
 } catch { W-Err ('失敗: ' + $_.Exception.Message) }
 
 W-Step '設定自動停機動作為關機'
 try {
-    Set-VM -Name $vmName -AutomaticStopAction TurnOff -ErrorAction Stop
-    W-OK 'AutomaticStopAction = TurnOff'
+    Set-VM -VM $vm -AutomaticStopAction ShutDown -ErrorAction Stop
+    W-OK 'AutomaticStopAction = ShutDown'
 } catch { W-Err ('失敗: ' + $_.Exception.Message) }
 
 W-Step "設定 GPU-PV 必要參數 (MMIO ${MMIO_LOW_GB}G/${MMIO_HIGH_GB}G + Cache)"
 try {
-    Set-VM -Name $vmName -GuestControlledCacheTypes $true
-    Set-VM -Name $vmName -LowMemoryMappedIoSpace ([uint64]($MMIO_LOW_GB * 1GB))
-    Set-VM -Name $vmName -HighMemoryMappedIoSpace ([uint64]($MMIO_HIGH_GB * 1GB))
+    Set-VM -VM $vm -GuestControlledCacheTypes $true
+    Set-VM -VM $vm -LowMemoryMappedIoSpace ([uint64]($MMIO_LOW_GB * 1GB))
+    Set-VM -VM $vm -HighMemoryMappedIoSpace ([uint64]($MMIO_HIGH_GB * 1GB))
     W-OK "GuestControlledCacheTypes=True, LowMMIO=${MMIO_LOW_GB}GB, HighMMIO=${MMIO_HIGH_GB}GB"
 } catch { W-Err ('失敗: ' + $_.Exception.Message) }
 
-$vmMem = Get-VMMemory -VMName $vmName
+$vmMem = Get-VMMemory -VM $vm
 W-Info ('VM 記憶體: {0:N0} MB (Startup), 動態記憶體: {1}' -f `
     ($vmMem.Startup / 1MB), $vmMem.DynamicMemoryEnabled)
 if (($vmMem.Startup / 1GB) -lt 4) {
@@ -627,27 +754,48 @@ if (($vmMem.Startup / 1GB) -lt 4) {
 #  4. 重新加入 GPU 分區介面卡 (清掉重複掛載,只留 1 個)
 # =========================================================
 W-Step '重新加入 GPU 分區介面卡'
+$gpuBindBad = $false
 try {
-    $existing = @(Get-VMGpuPartitionAdapter -VMName $vmName -ErrorAction SilentlyContinue)
+    $existing = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue)
     W-Info ('VM 現有介面卡: ' + $existing.Count + ' 個;主機可分割 GPU: ' + $hostPGpus.Count + ' 張')
     if ($existing.Count -gt 1) {
         W-Warn ('介面卡數 > 1,VM 內會看到重複的顯示卡 (兩張同名卡),現在清成 1 個')
     }
     if ($existing.Count -gt 0) {
         W-Info ('移除既有 ' + $existing.Count + ' 個 GPU 分區')
-        $existing | ForEach-Object { Remove-VMGpuPartitionAdapter -VMName $vmName -AdapterId $_.Id }
+        $existing | ForEach-Object { Remove-VMGpuPartitionAdapter -VM $vm -AdapterId $_.Id }
     }
-    Add-VMGpuPartitionAdapter -VMName $vmName -ErrorAction Stop
+    # 主機有多張可分割 GPU 時,不指定 InstancePath 會由 Hyper-V 自己挑,可能挑到別張卡 (同 v1.3)
+    $canPin = (Get-Command Add-VMGpuPartitionAdapter).Parameters.ContainsKey('InstancePath')
+    if ($pgpus.Count -gt 1 -and $canPin) {
+        W-Info ('主機有 ' + $pgpus.Count + ' 張可分割 GPU,指定 ' + $vendorName + ': ' + $pgpu.Name)
+        Add-VMGpuPartitionAdapter -VM $vm -InstancePath $pgpu.Name -ErrorAction Stop
+    } else {
+        if ($pgpus.Count -gt 1) {
+            $gpuBindBad = $true
+            W-Err '主機有多張可分割 GPU,但這版 Windows 的 Add-VMGpuPartitionAdapter 沒有 -InstancePath (Win10 主機),無法指定哪一張'
+            W-Info '  解法:到主機裝置管理員「停用」其他顯示卡後重跑本工具;NVIDIA 也可在本工具跑完後改跑 2_ 開頭的綁定工具'
+        }
+        Add-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop
+    }
     W-OK 'GPU 分區介面卡已加入'
+    $addedPath = [string](Get-VMGpuPartitionAdapter -VM $vm | Select-Object -First 1).InstancePath
+    if ($addedPath) {
+        W-Info ('介面卡 InstancePath: ' + $addedPath)
+        if ((Get-PnpIdFromPath $addedPath) -ne (Get-PnpIdFromPath $pgpu.Name)) {
+            $gpuBindBad = $true
+            W-Err ('VM 綁到的不是選中的那張 GPU: ' + $pgpu.Name)
+        }
+    }
 
-    $gpuAdapter = Get-VMGpuPartitionAdapter -VMName $vmName | Select-Object -First 1
+    $gpuAdapter = Get-VMGpuPartitionAdapter -VM $vm | Select-Object -First 1
     if ($gpuAdapter) {
         # 把百分比轉成 0~1,000,000,000 區間的整數
         $quotaMax = [uint64]($GPU_QUOTA_PCT * 10000000)
         $quotaMin = [uint64]($quotaMax * 0.8)  # Min 設為 Max 的 80% (留彈性)
         $quotaSet = $false
         try {
-            Set-VMGpuPartitionAdapter -VMName $vmName `
+            Set-VMGpuPartitionAdapter -VM $vm `
                 -MinPartitionVRAM $quotaMin -MaxPartitionVRAM $quotaMax -OptimalPartitionVRAM $quotaMax `
                 -MinPartitionEncode $quotaMin -MaxPartitionEncode $quotaMax -OptimalPartitionEncode $quotaMax `
                 -MinPartitionDecode $quotaMin -MaxPartitionDecode $quotaMax -OptimalPartitionDecode $quotaMax `
@@ -658,7 +806,7 @@ try {
             W-Warn ('完整配額 (VRAM+Encode+Decode+Compute) 寫入失敗: ' + $_.Exception.Message)
             W-Info '改只寫 VRAM 配額再試一次'
             try {
-                Set-VMGpuPartitionAdapter -VMName $vmName `
+                Set-VMGpuPartitionAdapter -VM $vm `
                     -MinPartitionVRAM $quotaMin -MaxPartitionVRAM $quotaMax -OptimalPartitionVRAM $quotaMax `
                     -ErrorAction Stop
                 $quotaSet = $true
@@ -669,11 +817,11 @@ try {
         if ($quotaSet) {
             W-OK ("GPU 分區配額已設定 ($GPU_QUOTA_PCT% per VM)")
         }
-        $chk = Get-VMGpuPartitionAdapter -VMName $vmName | Select-Object -First 1
+        $chk = Get-VMGpuPartitionAdapter -VM $vm | Select-Object -First 1
         W-Info ('讀回: MinPartitionVRAM=' + $chk.MinPartitionVRAM + '  MaxPartitionVRAM=' + $chk.MaxPartitionVRAM + '  OptimalPartitionVRAM=' + $chk.OptimalPartitionVRAM)
     }
 
-    $afterN = @(Get-VMGpuPartitionAdapter -VMName $vmName -ErrorAction SilentlyContinue).Count
+    $afterN = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue).Count
     if ($afterN -eq 1) {
         W-OK '介面卡數 = 1'
     } else {
@@ -686,188 +834,59 @@ try {
 # =========================================================
 W-Title 'VHDX 掛載 + 驅動複製'
 
-$hdd = Get-VMHardDiskDrive -VMName $vmName | Select-Object -First 1
-if (-not $hdd) {
+$hdds = @(Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path })
+if ($hdds.Count -eq 0) {
     W-Err '這個 VM 沒有掛 VHDX,無法複製驅動'
     exit 1
 }
-$vhdPath = $hdd.Path
-W-Info ('VHDX 路徑: ' + $vhdPath)
 
-W-Step '掛載 VHDX'
+$vhdPath = $null
 $driveLetter = $null
 $mountedDisk = $null
 $vmDrive = $null
+$copyDone = $false
+$dismountFailed = $false
+# 從掛載到複製結束整段包在 try/finally:中途出錯或按 Ctrl+C 也一定會卸載 (區塊內刻意不縮排)
 try {
-    $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
-    Start-Sleep -Seconds 2
-    $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
-    if ($parts.Count -eq 0) {
-        throw '找不到可掛載的分區'
-    }
-    $sysPart = $parts[0]
-    if (-not $sysPart.DriveLetter) {
-        Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
-        Start-Sleep -Seconds 1
-        $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
-    }
-    $driveLetter = $sysPart.DriveLetter
-    $vmDrive = $driveLetter + ':'
-    W-OK ('VHDX 已掛載到 ' + $vmDrive)
-
-    if (-not (Test-Path (Join-Path $vmDrive 'Windows\System32'))) {
-        throw ('找不到 ' + $vmDrive + '\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
-    }
-} catch {
-    W-Err ('掛載失敗: ' + $_.Exception.Message)
-    if ($mountedDisk) { Dismount-VHD -Path $vhdPath -ErrorAction SilentlyContinue }
-    exit 1
-}
-
-# ---------------------------------------------------------
-#  5-pre. (可選 -CleanOld) 清掉 VM 內既有的本廠牌驅動檔,再重搬 = 乾淨重裝
-#  v2 清理範圍改用 marker/檔名集合判定 (取代 v1.1 用 nv*/nv*.sys 萬用字元盲刪):
-#    - HostDriverStore\FileRepository 內「資料夾遞迴含本廠牌任一 marker」才刪
-#    - System32 / SysWOW64 / drivers 攤平檔,只刪「檔名有出現在本次 $copySet 套件裡」的
-#  Protect 清單 (boot-start 儲存驅動) 一律跳過保留,不是本工具搬進去的、刪了有開不了機風險
-# ---------------------------------------------------------
-function Remove-OldVendorFiles([string]$root, $vendorProfile, $copySetForClean) {
-    $protectedSys = @($vendorProfile.Protect | ForEach-Object { $_.ToLower() })
-    $result = [ordered]@{ Folders = 0; Files = 0; Skipped = 0; Failed = 0 }
-
-    # HostDriverStore:資料夾遞迴含本廠牌任一 marker 才刪 (避免誤刪別的廠牌/系統套件)
-    $hds = Join-Path $root 'Windows\System32\HostDriverStore\FileRepository'
-    if (Test-Path $hds) {
-        foreach ($dirItem in @(Get-ChildItem $hds -Directory -ErrorAction SilentlyContinue)) {
-            $innerNames = @(Get-ChildItem $dirItem.FullName -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-            $hit = @($vendorProfile.Markers | Where-Object { $innerNames -contains $_ })
-            if ($hit.Count -eq 0) { continue }
-            try {
-                Remove-Item -LiteralPath $dirItem.FullName -Recurse -Force -ErrorAction Stop
-                $result.Folders++
-                W-Info ('  刪除套件資料夾: ' + $dirItem.Name)
-            } catch {
-                $result.Failed++
-                W-Warn ('  刪不掉資料夾: ' + $dirItem.Name + ' - ' + $_.Exception.Message)
-            }
-        }
-    }
-
-    # 攤平檔:只刪「檔名有出現在本次來源套件集合裡」的那些 (即本工具會裝的檔),
-    # System32 / SysWOW64 / drivers 各自比對;Protect 清單一律跳過保留
-    $ourFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($pkg in $copySetForClean) {
-        Get-ChildItem $pkg.FullName -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { [void]$ourFileNames.Add($_.Name) }
-    }
-    $targets = @(
-        (Join-Path $root 'Windows\System32')
-        (Join-Path $root 'Windows\SysWOW64')
-        (Join-Path $root 'Windows\System32\drivers')
-    )
-    foreach ($dir in $targets) {
-        if (-not (Test-Path $dir)) { continue }
-        foreach ($fileItem in @(Get-ChildItem $dir -File -ErrorAction SilentlyContinue)) {
-            if (-not $ourFileNames.Contains($fileItem.Name)) { continue }
-            if ($protectedSys -contains $fileItem.Name.ToLower()) {
-                $result.Skipped++
-                W-Info ('  保留內建驅動: ' + $fileItem.FullName)
-                continue
-            }
-            try {
-                Remove-Item -LiteralPath $fileItem.FullName -Force -ErrorAction Stop
-                $result.Files++
-            } catch {
-                $result.Failed++
-                W-Warn ('  刪不掉: ' + $fileItem.FullName + ' - ' + $_.Exception.Message)
-            }
-        }
-    }
-    return $result
-}
-
-$doClean = $false
-if ($CleanOld) {
-    $doClean = $true
-} elseif ($NoCleanOld) {
-    $doClean = $false
-} else {
-    Write-Host ''
-    W-Warn ('可以先清掉 VM 內既有的 ' + $vendorName + ' 驅動檔再重搬 (乾淨重裝):')
-    W-Info '  - HostDriverStore\FileRepository 內含本廠牌 marker 的套件整包'
-    W-Info '  - System32 / SysWOW64 / drivers 攤平檔,只清本次會搬的檔名集合 (不用萬用字元)'
-    W-Info ('  - Windows 內建保護檔一律保留: ' + ($vp.Protect -join ', '))
-    W-Info '換過顯示卡、或 VM 內曾看到兩張同名卡的機器,建議清。'
-    $doClean = Ask-YN '要先清掉舊驅動檔嗎?'
-}
-if ($doClean) {
-    W-Step ('清除 VM 內既有 ' + $vendorName + ' 驅動檔 (-CleanOld)')
+# 逐顆找含 Windows\System32 的系統碟;不是的就卸載換下一顆
+foreach ($hdd in $hdds) {
+    $vhdPath = $hdd.Path
+    W-Step ('掛載 VHDX: ' + $vhdPath)
     try {
-        $cr = Remove-OldVendorFiles $vmDrive $vp $copySet
-        W-OK ('已刪除 ' + $cr.Folders + ' 個 HostDriverStore 套件資料夾、' + $cr.Files + ' 個攤平檔;保留內建 ' + $cr.Skipped + ' 個;失敗 ' + $cr.Failed + ' 個')
-        if ($cr.Failed -gt 0) {
-            W-Warn '有東西刪不掉 (可能被鎖定)。後面複製會覆蓋同名檔,殘留只會是新套件沒有的舊檔名'
-        }
+        $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
     } catch {
-        W-Err ('清除失敗: ' + $_.Exception.Message + ';繼續搬運 (只覆蓋同名檔)')
+        W-Warn ('掛載失敗: ' + $_.Exception.Message)
+        W-Info '若是上次執行中斷、磁碟還掛在主機上,請先在磁碟管理「中斷連結 VHD」再重跑'
+        continue
     }
-} else {
-    W-Info '略過清除舊驅動檔 (只覆蓋同名檔)'
-}
-
-# ---------------------------------------------------------
-#  5a. HostDriverStore 整包複製 ($copySet = 主顯示套件 + 延伸元件套件)
-# ---------------------------------------------------------
-$destDriverRoot = Join-Path $vmDrive 'Windows\System32\HostDriverStore\FileRepository'
-$hdsOK = 0
-$hdsFail = 0
-$hdsFailNames = @()
-try {
-    if (-not (Test-Path $destDriverRoot)) {
-        New-Item -Path $destDriverRoot -ItemType Directory -Force | Out-Null
-    }
-} catch {
-    W-Err ('建立 HostDriverStore 目錄失敗: ' + $_.Exception.Message)
-}
-
-# 逐資料夾 try/catch:一個失敗不能讓後面的全部略過
-# (-CleanOld 之後尤其致命:舊的已經清掉,新的沒進去,VM 開機就沒驅動)
-foreach ($folder in $copySet) {
-    $destFolder = Join-Path $destDriverRoot $folder.Name
-    W-Step ('複製 DriverStore: ' + $folder.Name)
     try {
-        if (Test-Path $destFolder) {
-            Remove-Item $destFolder -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
+        if ($parts.Count -eq 0) {
+            throw '找不到可掛載的分區'
         }
-        Copy-Item -Path $folder.FullName -Destination $destFolder -Recurse -Force -ErrorAction Stop
-        $hdsOK++
+        $sysPart = $parts[0]
+        if (-not $sysPart.DriveLetter) {
+            Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
+            Start-Sleep -Seconds 1
+            $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+        }
+        $driveLetter = $sysPart.DriveLetter
+        if (-not (Test-Path (Join-Path ($driveLetter + ':') 'Windows\System32'))) {
+            throw ('找不到 ' + $driveLetter + ':\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
+        }
+        $vmDrive = $driveLetter + ':'
+        W-OK ('VHDX 已掛載到 ' + $vmDrive)
+        break
     } catch {
-        $hdsFail++
-        $hdsFailNames += $folder.Name
-        W-Err ('  複製失敗: ' + $folder.Name + ' - ' + $_.Exception.Message)
+        W-Warn ('不使用這顆磁碟: ' + $_.Exception.Message)
     }
+    Dismount-VHD -Path $vhdPath -ErrorAction Stop
+    $mountedDisk = $null
 }
-if ($hdsFail -eq 0) {
-    W-OK ('HostDriverStore 已複製 ' + $hdsOK + ' 個資料夾')
-} else {
-    W-Err ('HostDriverStore 複製: 成功 ' + $hdsOK + ' 個 / 失敗 ' + $hdsFail + ' 個 (' + ($hdsFailNames -join ', ') + ')')
-    if ($hdsFailNames -contains $chosenDisplay.Name) {
-        W-Err '  失敗的包含選中的主顯示套件,VM 開機後 GPU 一定不能用'
-    }
-    W-Err '  結束時會回 exit 1;請關掉佔用 VHDX 的程式後重跑本工具'
-}
+if (-not $vmDrive) { throw '這個 VM 的磁碟都找不到 Windows 系統碟,無法複製驅動' }
 
-# ---------------------------------------------------------
-#  5b. 攤平複製到 System32 / SysWOW64 / drivers
-#  v2 對 $copySet 每包「遞迴」掃檔 (AMD 主套件的檔在子資料夾如 B026373\ 裡),逐檔用
-#  Get-ExeArch 讀 PE machine type 判架構分流 (AMD 的 atioglxx.dll 32/64 位同檔名、分放不同
-#  子資料夾,只能靠 PE 判)。兩項強化 (對抗審查 finding 1/2):
-#   ① 先建「攤平計畫」:key = 檔名+目的地,同 key 只留版本最新的來源。消除「同名檔 (如
-#      amdxc64.dll 同時在主套件與延伸套件) 依套件列舉順序後者蓋前者」的不確定性;x64/x86
-#      同名檔目的地不同、key 不同,兩份都會保留。
-#   ② FlattenPrefixes 白名單 (見 $VendorProfiles):AMD 只攤平 amd*/ati* 檔,避免把套件內
-#      萬一有的、與 Windows 系統檔同名的通用檔覆蓋掉。NVIDIA 不設前綴 → 沿用 v1.1 全攤平。
-# ---------------------------------------------------------
-W-Step ('攤平複製到 System32 / SysWOW64 / drivers (' + $copySet.Count + ' 個套件,遞迴,同名同目的取最新版)')
+# 先建攤平計畫 (規則說明見 5b);5-pre 清舊檔時只刪計畫內會補回來的檔
 $destSystem32 = Join-Path $vmDrive 'Windows\System32'
 $destSysWOW64 = Join-Path $vmDrive 'Windows\SysWOW64'
 $destDrivers  = Join-Path $vmDrive 'Windows\System32\drivers'
@@ -920,6 +939,138 @@ foreach ($folder in $copySet) {
     }
 }
 
+# ---------------------------------------------------------
+#  5-pre. (可選 -CleanOld) 清掉 VM 內既有的本廠牌驅動檔,再重搬 = 乾淨重裝
+#  v2 清理範圍改用 marker/檔名集合判定 (取代 v1.1 用 nv*/nv*.sys 萬用字元盲刪):
+#    - HostDriverStore\FileRepository 內「資料夾遞迴含本廠牌任一 marker」才刪
+#    - System32 / SysWOW64 / drivers 攤平檔,只刪「攤平計畫 $plan 內、等一下會重新複製」的
+#  Protect 清單 (boot-start 儲存驅動) 一律跳過保留,不是本工具搬進去的、刪了有開不了機風險
+# ---------------------------------------------------------
+function Remove-OldVendorFiles([string]$root, $vendorProfile, $flatPlan) {
+    $protectedSys = @($vendorProfile.Protect | ForEach-Object { $_.ToLower() })
+    $result = [ordered]@{ Folders = 0; Files = 0; Skipped = 0; Failed = 0 }
+
+    # HostDriverStore:資料夾遞迴含本廠牌任一 marker 才刪 (避免誤刪別的廠牌/系統套件)
+    $hds = Join-Path $root 'Windows\System32\HostDriverStore\FileRepository'
+    if (Test-Path $hds) {
+        foreach ($dirItem in @(Get-ChildItem $hds -Directory -ErrorAction SilentlyContinue)) {
+            $innerNames = @(Get-ChildItem $dirItem.FullName -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+            $hit = @($vendorProfile.Markers | Where-Object { $innerNames -contains $_ })
+            if ($hit.Count -eq 0) { continue }
+            try {
+                Remove-Item -LiteralPath $dirItem.FullName -Recurse -Force -ErrorAction Stop
+                $result.Folders++
+                W-Info ('  刪除套件資料夾: ' + $dirItem.Name)
+            } catch {
+                $result.Failed++
+                W-Warn ('  刪不掉資料夾: ' + $dirItem.Name + ' - ' + $_.Exception.Message)
+            }
+        }
+    }
+
+    # 攤平檔:只刪攤平計畫內的「檔名 + 目的資料夾」(刪掉的一定會重新複製);Protect 清單一律跳過保留
+    foreach ($item in $flatPlan.Values) {
+        $target = Join-Path $item.Dest $item.Name
+        if (-not (Test-Path -LiteralPath $target)) { continue }
+        if ($protectedSys -contains $item.Name.ToLower()) {
+            $result.Skipped++
+            W-Info ('  保留內建驅動: ' + $target)
+            continue
+        }
+        try {
+            Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+            $result.Files++
+        } catch {
+            $result.Failed++
+            W-Warn ('  刪不掉: ' + $target + ' - ' + $_.Exception.Message)
+        }
+    }
+    return $result
+}
+
+$doClean = $false
+if ($CleanOld) {
+    $doClean = $true
+} elseif ($NoCleanOld) {
+    $doClean = $false
+} else {
+    Write-Host ''
+    W-Warn ('可以先清掉 VM 內既有的 ' + $vendorName + ' 驅動檔再重搬 (乾淨重裝):')
+    W-Info '  - HostDriverStore\FileRepository 內含本廠牌 marker 的套件整包'
+    W-Info '  - System32 / SysWOW64 / drivers 攤平檔,只清本次會搬的檔名集合 (不用萬用字元)'
+    W-Info ('  - Windows 內建保護檔一律保留: ' + ($vp.Protect -join ', '))
+    W-Info '換過顯示卡、或 VM 內曾看到兩張同名卡的機器,建議清。'
+    $doClean = Ask-YN '要先清掉舊驅動檔嗎?'
+}
+if ($doClean) {
+    W-Step ('清除 VM 內既有 ' + $vendorName + ' 驅動檔 (-CleanOld)')
+    try {
+        $cr = Remove-OldVendorFiles $vmDrive $vp $plan
+        W-OK ('已刪除 ' + $cr.Folders + ' 個 HostDriverStore 套件資料夾、' + $cr.Files + ' 個攤平檔;保留內建 ' + $cr.Skipped + ' 個;失敗 ' + $cr.Failed + ' 個')
+        if ($cr.Failed -gt 0) {
+            W-Warn '有東西刪不掉 (可能被鎖定)。後面複製會覆蓋同名檔,殘留只會是新套件沒有的舊檔名'
+        }
+    } catch {
+        W-Err ('清除失敗: ' + $_.Exception.Message + ';繼續搬運 (只覆蓋同名檔)')
+    }
+} else {
+    W-Info '略過清除舊驅動檔 (只覆蓋同名檔)'
+}
+
+# ---------------------------------------------------------
+#  5a. HostDriverStore 整包複製 ($copySet = 主顯示套件 + 延伸元件套件)
+# ---------------------------------------------------------
+$destDriverRoot = Join-Path $vmDrive 'Windows\System32\HostDriverStore\FileRepository'
+$hdsOK = 0
+$hdsFail = 0
+$hdsFailNames = @()
+try {
+    if (-not (Test-Path $destDriverRoot)) {
+        New-Item -Path $destDriverRoot -ItemType Directory -Force | Out-Null
+    }
+} catch {
+    W-Err ('建立 HostDriverStore 目錄失敗: ' + $_.Exception.Message)
+}
+
+# 逐資料夾 try/catch:一個失敗不能讓後面的全部略過
+# (-CleanOld 之後尤其致命:舊的已經清掉,新的沒進去,VM 開機就沒驅動)
+foreach ($folder in ($copySet + $extraSameVer)) {
+    $destFolder = Join-Path $destDriverRoot $folder.Name
+    W-Step ('複製 DriverStore: ' + $folder.Name)
+    try {
+        if (Test-Path $destFolder) {
+            Remove-Item $destFolder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Copy-Item -Path $folder.FullName -Destination $destFolder -Recurse -Force -ErrorAction Stop
+        $hdsOK++
+    } catch {
+        $hdsFail++
+        $hdsFailNames += $folder.Name
+        W-Err ('  複製失敗: ' + $folder.Name + ' - ' + $_.Exception.Message)
+    }
+}
+if ($hdsFail -eq 0) {
+    W-OK ('HostDriverStore 已複製 ' + $hdsOK + ' 個資料夾')
+} else {
+    W-Err ('HostDriverStore 複製: 成功 ' + $hdsOK + ' 個 / 失敗 ' + $hdsFail + ' 個 (' + ($hdsFailNames -join ', ') + ')')
+    if ($hdsFailNames -contains $chosenDisplay.Name) {
+        W-Err '  失敗的包含選中的主顯示套件,VM 開機後 GPU 一定不能用'
+    }
+    W-Err '  結束時會回 exit 1;請關掉佔用 VHDX 的程式後重跑本工具'
+}
+
+# ---------------------------------------------------------
+#  5b. 攤平複製到 System32 / SysWOW64 / drivers
+#  v2 對 $copySet 每包「遞迴」掃檔 (AMD 主套件的檔在子資料夾如 B026373\ 裡),逐檔用
+#  Get-ExeArch 讀 PE machine type 判架構分流 (AMD 的 atioglxx.dll 32/64 位同檔名、分放不同
+#  子資料夾,只能靠 PE 判)。兩項強化 (對抗審查 finding 1/2):
+#   ① 先建「攤平計畫」:key = 檔名+目的地,同 key 只留版本最新的來源。消除「同名檔 (如
+#      amdxc64.dll 同時在主套件與延伸套件) 依套件列舉順序後者蓋前者」的不確定性;x64/x86
+#      同名檔目的地不同、key 不同,兩份都會保留。
+#   ② FlattenPrefixes 白名單 (見 $VendorProfiles):AMD 只攤平 amd*/ati* 檔,避免把套件內
+#      萬一有的、與 Windows 系統檔同名的通用檔覆蓋掉。NVIDIA 不設前綴 → 沿用 v1.1 全攤平。
+# ---------------------------------------------------------
+W-Step ('攤平複製到 System32 / SysWOW64 / drivers (' + $copySet.Count + ' 個套件,遞迴,同名同目的取最新版)')
 # 執行攤平 (依計畫,每個 key 只複製一次勝出的來源)
 # $flatCopiedFrom: 檔名(小寫) -> 落地來源;5c 版本比對用 System32/drivers 的 64 位主檔 (SysWOW64 不記)
 $flatCopiedFrom = @{}
@@ -987,9 +1138,9 @@ if ($venId -eq '10DE') {
 
     $essentialDlls = @(
         [PSCustomObject]@{ Name = 'nvcuda.dll';            Critical = $true;  Note = 'CUDA Driver API' }
-        [PSCustomObject]@{ Name = 'nvcompiler.dll';        Critical = $true;  Note = 'NVRTC 編譯器' }
-        [PSCustomObject]@{ Name = 'nvfatbinaryLoader.dll'; Critical = $true;  Note = 'CUDA fatbin loader' }
-        [PSCustomObject]@{ Name = 'nvptxJitCompiler.dll';  Critical = $true;  Note = 'PTX JIT 編譯器' }
+        [PSCustomObject]@{ Name = 'nvcompiler.dll';        Critical = $false; Note = 'NVRTC 編譯器' }
+        [PSCustomObject]@{ Name = 'nvfatbinaryLoader.dll'; Critical = $false; Note = 'CUDA fatbin loader' }
+        [PSCustomObject]@{ Name = 'nvptxJitCompiler.dll';  Critical = $false; Note = 'PTX JIT 編譯器' }
         [PSCustomObject]@{ Name = 'nvcudadebugger.dll';    Critical = $false; Note = 'CUDA debugger' }
         [PSCustomObject]@{ Name = 'nvopencl.dll';          Critical = $false; Note = 'OpenCL ICD' }
         [PSCustomObject]@{ Name = 'nvcuvid.dll';           Critical = $false; Note = 'CUDA 影片解碼' }
@@ -1019,6 +1170,7 @@ if ($venId -eq '10DE') {
             $copiedAny = $true
         } catch {
             W-Warn ('    System32 寫入失敗: ' + $_.Exception.Message)
+            $flatFail++
         }
 
         # 備援:VM HostDriverStore 內選中套件的資料夾也補一份
@@ -1129,6 +1281,7 @@ if ($venId -eq '10DE') {
             $flatCopiedFrom[$fname.ToLower()] = $src
         } catch {
             W-Warn ("  [!] $fname : $($_.Exception.Message)")
+            $flatFail++
         }
     }
 
@@ -1160,6 +1313,16 @@ foreach ($chk in $vp.CheckFiles) {
 # $flatCopiedFrom,同名檔可能存在於多個套件,以真正落地 VM 的那份為準,不是隨便挑一個)
 W-Step ('版本比對 (主顯示套件 ' + $chosenDisplay.Name + ',版本 ' + $chosenDisplay.DisplayVer + ')')
 $verMismatch = 0
+# 主機實際掛載的套件資料夾必須存在於 VM (GPU-PV 就是照這個名字找檔)
+if ($activeFolderName) {
+    $activeInVm = Join-Path $destDriverRoot $activeFolderName
+    if (@(Get-ChildItem -LiteralPath $activeInVm -Filter $vp.DisplayMarker -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0) {
+        W-OK ('  主機掛載套件已在 VM: HostDriverStore\' + $activeFolderName)
+    } else {
+        W-Err ('  VM 缺主機掛載的套件資料夾 HostDriverStore\' + $activeFolderName + ' (VM 內顯示卡會 Code 43)')
+        $verMismatch++
+    }
+}
 foreach ($vc in $vp.VerCheckFiles) {
     $vmPath = Join-Path $vmDrive $vc.VmRel
     $srcPath = $flatCopiedFrom[$vc.SrcKey.ToLower()]
@@ -1206,8 +1369,8 @@ if ($venId -eq '10DE') {
     }
 }
 
-if ($missingCritical -gt 0 -or $verMismatch -gt 0 -or $hdsFail -gt 0) {
-    W-Warn ('有 ' + $missingCritical + ' 個關鍵檔案缺失、' + $verMismatch + ' 個版本不符/缺檔、' + $hdsFail + ' 個 HostDriverStore 套件沒複製成功,VM 開機後可能仍無法建立 D3D12 / OpenGL')
+if ($missingCritical -gt 0 -or $verMismatch -gt 0 -or $hdsFail -gt 0 -or $flatFail -gt 0) {
+    W-Warn ('有 ' + $missingCritical + ' 個關鍵檔案缺失、' + $verMismatch + ' 個版本不符/缺檔、' + $hdsFail + ' 個 HostDriverStore 套件、' + $flatFail + ' 個單檔沒複製成功,VM 開機後可能仍無法建立 D3D12 / OpenGL')
     W-Info ('請檢查主機 ' + $vendorName + ' 驅動是否完整,或關掉佔用 VHDX 的程式後重跑')
 } else {
     W-OK '所有關鍵檔案已到位,版本與來源套件一致'
@@ -1218,13 +1381,25 @@ if ($missingCritical -gt 0 -or $verMismatch -gt 0 -or $hdsFail -gt 0) {
 # =========================================================
 #  6. 卸載 VHDX
 # =========================================================
-W-Step '卸載 VHDX'
-try {
-    Dismount-VHD -Path $vhdPath -ErrorAction Stop
-    W-OK '卸載完成'
+$copyDone = $true
 } catch {
-    W-Err ('卸載失敗(可能被佔用): ' + $_.Exception.Message)
-    W-Info '請手動關閉所有開啟的檔案總管視窗後再跑一次 Dismount-VHD'
+    W-Err ('VHDX 作業中斷: ' + $_.Exception.Message)
+} finally {
+    if ($mountedDisk) {
+        W-Step '卸載 VHDX'
+        try {
+            Dismount-VHD -Path $vhdPath -ErrorAction Stop
+            W-OK '卸載完成'
+        } catch {
+            $dismountFailed = $true
+            W-Err ('卸載失敗(可能被佔用): ' + $_.Exception.Message)
+            W-Info ('VHDX 還掛在主機上,VM 會無法開機。請關閉檔案總管視窗後手動執行: Dismount-VHD -Path "' + $vhdPath + '"')
+        }
+    }
+}
+if (-not $copyDone -or $dismountFailed) {
+    W-Err '未完成:請先排除上面的錯誤再重跑本工具,暫時不要啟動 VM'
+    exit 1
 }
 
 # =========================================================
@@ -1234,14 +1409,14 @@ W-Title ('完成 - GPU-PV 直通配置 DriverOnly v2 (' + $vendorName + ',未搬
 
 Write-Host ''
 Write-Host '目前 VM 狀態:' -ForegroundColor White
-$vmNow = Get-VM -Name $vmName
-$gpuNow = @(Get-VMGpuPartitionAdapter -VMName $vmName -ErrorAction SilentlyContinue).Count
+$vmNow = Get-VM -Id $vm.Id
+$gpuNow = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue).Count
 W-Info ('名稱           : ' + $vmNow.Name)
 W-Info ('狀態           : ' + $vmNow.State)
 W-Info ('GPU 分區介面卡 : ' + $gpuNow + ' 個 (應為 1)')
-W-Info ('動態記憶體     : ' + (Get-VMMemory -VMName $vmName).DynamicMemoryEnabled)
+W-Info ('動態記憶體     : ' + (Get-VMMemory -VM $vm).DynamicMemoryEnabled)
 W-Info ('顯卡廠牌       : ' + $vendorName + ' (VEN_' + $venId + ')')
-W-Info ('搬入驅動套件   : ' + $chosenDisplay.Name + '  [' + $chosenDisplay.DisplayVer + ']')
+W-Info ('搬入驅動套件   : ' + $chosenDisplay.Name + '  [' + $chosenDisplay.DisplayVer + ']  (' + $pickReason + ')')
 W-Info ('清除舊驅動檔   : ' + $(if ($doClean) { '有 (-CleanOld,乾淨重裝)' } else { '無 (只覆蓋同名檔)' }))
 W-Info ('HostDriverStore : 成功 ' + $hdsOK + ' 個 / 失敗 ' + $hdsFail + ' 個套件;攤平失敗 ' + $flatFail + ' 檔')
 
@@ -1272,7 +1447,7 @@ Write-Host ''
 
 if (Ask-YN '要立即啟動 VM 嗎?') {
     try {
-        Start-VM -Name $vmName -ErrorAction Stop
+        Start-VM -VM $vm -ErrorAction Stop
         W-OK ('已啟動 ' + $vmName)
     } catch {
         W-Err ('啟動失敗: ' + $_.Exception.Message)
@@ -1280,4 +1455,4 @@ if (Ask-YN '要立即啟動 VM 嗎?') {
 }
 
 Write-Host ''
-if ($gpuNow -eq 1 -and $missingCritical -eq 0 -and $verMismatch -eq 0 -and $hdsFail -eq 0 -and $flatFail -eq 0) { exit 0 } else { exit 1 }
+if ($gpuNow -eq 1 -and -not $gpuBindBad -and $missingCritical -eq 0 -and $verMismatch -eq 0 -and $hdsFail -eq 0 -and $flatFail -eq 0) { exit 0 } else { exit 1 }

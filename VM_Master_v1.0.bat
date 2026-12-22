@@ -206,6 +206,8 @@ if ($startConfirm -notmatch '^[Yy]') {
 # 用兩個變數記錄各階段結果,最後總結用
 $stage1Result = '未執行'
 $stage2Result = '未執行'
+$task1Result  = '未建立'
+$task2Result  = '未建立'
 
 # #########################################################
 # #########################################################
@@ -327,7 +329,7 @@ try {
     #  1.3 備份 + 寫入
     # ---------------------------------------------------------
     $backupDir = 'C:\ProgramData\VM_NVFix\backup'
-    if (-not (Test-Path $backupDir)) { New-Item -Path $backupDir -ItemType Directory -Force | Out-Null }
+    if (-not (Test-Path $backupDir)) { New-Item -Path $backupDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
     $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 
     $umd64Multi = if ($hasUmd64) { @($umd64Dll, $umd64Dll, $umd64Dll, $umd64Dll) } else { $null }
@@ -342,15 +344,18 @@ try {
             $bkPath = Join-Path $backupDir ("class_{0}_{1}.reg" -f $t.SubKey, $timestamp)
             $regPath = "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\$($t.SubKey)"
             & reg.exe export $regPath $bkPath /y | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bkPath)) { throw "reg export 回傳 $LASTEXITCODE" }
             W-Info ('  備份 -> ' + $bkPath)
         } catch {
-            W-Warn ('  備份失敗 (繼續): ' + $_.Exception.Message)
+            W-Err ('  備份失敗,不修改這個子鍵: ' + $_.Exception.Message)
+            $writeFail++
+            continue
         }
 
         # OpenGL ICD
         try {
-            New-ItemProperty -Path $t.Path -Name 'OpenGLDriverName' -Value @($openglDll) -PropertyType MultiString -Force | Out-Null
-            New-ItemProperty -Path $t.Path -Name 'OpenGLVersion' -Value 4096 -PropertyType DWord -Force | Out-Null
+            New-ItemProperty -Path $t.Path -Name 'OpenGLDriverName' -Value @($openglDll) -PropertyType MultiString -Force -ErrorAction Stop | Out-Null
+            New-ItemProperty -Path $t.Path -Name 'OpenGLVersion' -Value 4096 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
             W-Info '  OpenGL ICD .................. OK'
         } catch {
             W-Err ('  OpenGL ICD 寫入失敗: ' + $_.Exception.Message)
@@ -361,20 +366,22 @@ try {
         # D3D UMD x64
         if ($umd64Multi) {
             try {
-                New-ItemProperty -Path $t.Path -Name 'UserModeDriverName' -Value $umd64Multi -PropertyType MultiString -Force | Out-Null
+                New-ItemProperty -Path $t.Path -Name 'UserModeDriverName' -Value $umd64Multi -PropertyType MultiString -Force -ErrorAction Stop | Out-Null
                 W-Info '  D3D UMD x64 ................. OK'
             } catch {
                 W-Warn ('  D3D UMD x64 寫入失敗: ' + $_.Exception.Message)
+                $writeFail++
             }
         }
 
         # D3D UMD WoW
         if ($umd32Multi) {
             try {
-                New-ItemProperty -Path $t.Path -Name 'UserModeDriverNameWoW' -Value $umd32Multi -PropertyType MultiString -Force | Out-Null
+                New-ItemProperty -Path $t.Path -Name 'UserModeDriverNameWoW' -Value $umd32Multi -PropertyType MultiString -Force -ErrorAction Stop | Out-Null
                 W-Info '  D3D UMD WoW (32-bit) ........ OK'
             } catch {
                 W-Warn ('  D3D UMD WoW 寫入失敗: ' + $_.Exception.Message)
+                $writeFail++
             }
         }
 
@@ -393,7 +400,7 @@ try {
     if ($mkTask -match '^[Yy]') {
         try {
             $taskFolder = 'C:\ProgramData\VM_NVFix'
-            if (-not (Test-Path $taskFolder)) { New-Item -Path $taskFolder -ItemType Directory -Force | Out-Null }
+            if (-not (Test-Path $taskFolder)) { New-Item -Path $taskFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null }
 
             $bootScript = @'
 $ErrorActionPreference = 'Continue'
@@ -450,7 +457,7 @@ try {
 }
 '@
             $bootScriptPath = Join-Path $taskFolder 'Apply_Boot.ps1'
-            Set-Content -Path $bootScriptPath -Value $bootScript -Encoding UTF8
+            Set-Content -Path $bootScriptPath -Value $bootScript -Encoding UTF8 -ErrorAction Stop
 
             $taskName = 'VM_NVFix_BootApply'
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -463,14 +470,18 @@ try {
             Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
                                   -Principal $principal -Settings $settings `
                                   -Description 'VM_NVFix - reapply NVIDIA OpenGL/D3D ICD after boot' `
-                                  -Force | Out-Null
+                                  -Force -ErrorAction Stop | Out-Null
             W-OK ('排程已建立: ' + $taskName)
+            $task1Result = '已建立'
         } catch {
             W-Err ('排程建立失敗: ' + $_.Exception.Message)
+            $task1Result = '建立失敗'
         }
     }
 
-    if ($writeOK -gt 0) {
+    if ($writeOK -gt 0 -and ($writeFail -gt 0 -or $task1Result -eq '建立失敗')) {
+        $stage1Result = "部分失敗 ($writeOK 子鍵成功,$writeFail 項寫入失敗,排程$task1Result)"
+    } elseif ($writeOK -gt 0) {
         $stage1Result = "成功 ($writeOK 子鍵)"
     } else {
         $stage1Result = '失敗:沒有任何子鍵寫入成功'
@@ -621,23 +632,41 @@ try {
         'BaseBoard SN' = '(未設定)'
     }
 
+    $stage2Fail = @()   # 失敗的項目,最後總結用
+
+    # 先把 MachineGuid / ProductId / 電腦名稱的舊值存在同一個檔 (既有的機器金鑰檔名含 MachineGuid,要還原時需要它);存不了就三個都不改
+    $idSaved = $false
+    try {
+        $idBackupDir = 'C:\ProgramData\VM_NVFix\backup'
+        if (-not (Test-Path $idBackupDir)) { New-Item -Path $idBackupDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
+        $oldGuid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop).MachineGuid
+        $oldProductId = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'ProductId' -ErrorAction Stop).ProductId
+        $oldName = [System.Net.Dns]::GetHostName()
+        $idBackup = Join-Path $idBackupDir ('machineguid_{0}.txt' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        Set-Content -Path $idBackup -Value "MachineGuid=$oldGuid`r`nProductId=$oldProductId`r`nComputerName=$oldName" -Encoding UTF8 -ErrorAction Stop
+        $idSaved = $true
+        W-Info ('舊的 MachineGuid / ProductId / 電腦名稱已備份 -> ' + $idBackup)
+    } catch { W-Err ('舊值備份失敗:' + $_.Exception.Message) }
+
     # ---------------------------------------------------------
     #  2.3 MachineGuid
     # ---------------------------------------------------------
     W-Step '修改 MachineGuid (HKLM\SOFTWARE\Microsoft\Cryptography)'
     try {
+        if (-not $idSaved) { throw '舊值沒有備份成功,不修改' }
         $newGuid = [guid]::NewGuid().ToString()
         Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' `
                          -Name 'MachineGuid' -Value $newGuid -ErrorAction Stop
         W-OK ('MachineGuid = ' + $newGuid)
         $report['MachineGuid'] = $newGuid
-    } catch { W-Err ('失敗:' + $_.Exception.Message) }
+    } catch { W-Err ('失敗:' + $_.Exception.Message); $stage2Fail += 'MachineGuid' }
 
     # ---------------------------------------------------------
     #  2.4 ProductId
     # ---------------------------------------------------------
     W-Step '修改 Windows ProductId'
     try {
+        if (-not $idSaved) { throw '舊值沒有備份成功,不修改' }
         $newProductId = '{0:D5}-{1:D3}-{2:D7}-{3:D5}' -f `
             (Get-Random -Maximum 100000), (Get-Random -Maximum 1000), `
             (Get-Random -Maximum 10000000), (Get-Random -Maximum 100000)
@@ -645,7 +674,7 @@ try {
                          -Name 'ProductId' -Value $newProductId -ErrorAction Stop
         W-OK ('ProductId = ' + $newProductId)
         $report['ProductId'] = $newProductId
-    } catch { W-Err ('失敗:' + $_.Exception.Message) }
+    } catch { W-Err ('失敗:' + $_.Exception.Message); $stage2Fail += 'ProductId' }
 
     # ---------------------------------------------------------
     #  2.5 BIOS 登錄檔
@@ -678,13 +707,14 @@ try {
         try {
             $v = $biosMap[$k]
             if ($v -is [int]) {
-                New-ItemProperty -Path $biosPath -Name $k -Value $v -PropertyType DWord -Force | Out-Null
+                New-ItemProperty -Path $biosPath -Name $k -Value $v -PropertyType DWord -Force -ErrorAction Stop | Out-Null
             } else {
-                New-ItemProperty -Path $biosPath -Name $k -Value $v -PropertyType String -Force | Out-Null
+                New-ItemProperty -Path $biosPath -Name $k -Value $v -PropertyType String -Force -ErrorAction Stop | Out-Null
             }
             W-Info ("{0,-22} = {1}" -f $k, $v)
         } catch {
             W-Err ($k + ' 失敗:' + $_.Exception.Message)
+            $stage2Fail += $k
         }
     }
 
@@ -695,7 +725,7 @@ try {
     $sysInfoPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemInformation'
     $sysInfoMap = $null
     try {
-        if (-not (Test-Path $sysInfoPath)) { New-Item -Path $sysInfoPath -Force | Out-Null }
+        if (-not (Test-Path $sysInfoPath)) { New-Item -Path $sysInfoPath -Force -ErrorAction Stop | Out-Null }
         $sysInfoMap = @{
             'BIOSVendor'         = $brand.BIOSVendor
             'BIOSVersion'        = $brand.BIOSVersion
@@ -705,10 +735,10 @@ try {
         }
         foreach ($k in $sysInfoMap.Keys) {
             New-ItemProperty -Path $sysInfoPath -Name $k -Value $sysInfoMap[$k] `
-                             -PropertyType String -Force | Out-Null
+                             -PropertyType String -Force -ErrorAction Stop | Out-Null
         }
         W-OK 'SystemInformation 已更新'
-    } catch { W-Err ('失敗:' + $_.Exception.Message) }
+    } catch { W-Err ('失敗:' + $_.Exception.Message); $stage2Fail += 'SystemInformation' }
 
     # ---------------------------------------------------------
     #  2.7 變更電腦名稱
@@ -719,11 +749,13 @@ try {
     $suffix   = -join ((48..57) + (65..90) | Get-Random -Count 7 | ForEach-Object { [char]$_ })
     $newName  = "$prefix-$suffix"
     try {
+        if (-not $idSaved) { throw '舊值沒有備份成功,不修改' }
         Rename-Computer -NewName $newName -Force -ErrorAction Stop
         W-OK ('電腦名稱 = ' + $newName + '  (重開機後生效)')
         $report['電腦名稱'] = "$newName (重開生效)"
     } catch {
         W-Err ('失敗:' + $_.Exception.Message)
+        $stage2Fail += '電腦名稱'
     }
 
     # ---------------------------------------------------------
@@ -736,7 +768,7 @@ try {
     if ($taskYn -match '^[Yy]') {
         try {
             $taskFolder = 'C:\ProgramData\VM_Camo'
-            if (-not (Test-Path $taskFolder)) { New-Item -Path $taskFolder -ItemType Directory -Force | Out-Null }
+            if (-not (Test-Path $taskFolder)) { New-Item -Path $taskFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null }
 
             $profileData = @{
                 Brand    = $brand
@@ -744,7 +776,7 @@ try {
                 SysInfo  = $sysInfoMap
                 SavedAt  = (Get-Date).ToString('o')
             }
-            $profileData | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $taskFolder 'profile.json') -Encoding UTF8
+            $profileData | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $taskFolder 'profile.json') -Encoding UTF8 -ErrorAction Stop
 
             $bootScript = @'
 try {
@@ -790,7 +822,7 @@ try {
 }
 '@
             $bootScriptPath = Join-Path $taskFolder 'Apply_Boot.ps1'
-            Set-Content -Path $bootScriptPath -Value $bootScript -Encoding UTF8
+            Set-Content -Path $bootScriptPath -Value $bootScript -Encoding UTF8 -ErrorAction Stop
 
             $taskName = 'VM_Camo_BootApply'
             Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -803,10 +835,13 @@ try {
             Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
                                   -Principal $principal -Settings $settings `
                                   -Description 'VM Camouflage - reapply BIOS registry after boot' `
-                                  -Force | Out-Null
+                                  -Force -ErrorAction Stop | Out-Null
             W-OK ('排程已建立: ' + $taskName)
+            $task2Result = '已建立'
         } catch {
             W-Err ('排程建立失敗:' + $_.Exception.Message)
+            $task2Result = '建立失敗'
+            $stage2Fail += '開機排程'
         }
     }
 
@@ -818,7 +853,11 @@ try {
     foreach ($k in $report.Keys) {
         Write-Host ('    {0,-14}: {1}' -f $k, $report[$k]) -ForegroundColor White
     }
-    $stage2Result = '成功 (' + $brand.Name + ')'
+    if ($stage2Fail.Count -gt 0) {
+        $stage2Result = '部分失敗: ' + ($stage2Fail -join ', ')
+    } else {
+        $stage2Result = '成功 (' + $brand.Name + ')'
+    }
 
 } catch {
     if ($_.Exception.Message -notmatch 'INVALID_CHOICE') {
@@ -852,9 +891,9 @@ Write-Host '   1. 電腦名稱需重新開機才會生效'
 Write-Host '   2. OpenGL 修補也需重開機 (PnP 重掃時排程會自動再套一次)'
 Write-Host '   3. Volume Serial(磁碟區序號)需用 VolumeID.exe 另行修改'
 Write-Host '   4. MAC 位址需在主機端 Hyper-V 修改 (執行 Host_Camo)'
-Write-Host '   5. 兩個排程都已建立,日誌位置:'
-Write-Host '        C:\ProgramData\VM_NVFix\boot.log'
-Write-Host '        C:\ProgramData\VM_Camo\boot.log'
+Write-Host '   5. 開機排程與日誌位置:'
+Write-Host ('        NVFix ' + $task1Result + '  C:\ProgramData\VM_NVFix\boot.log')
+Write-Host ('        Camo  ' + $task2Result + '  C:\ProgramData\VM_Camo\boot.log')
 Write-Host ''
 
 # 重開機 (預設 Y,5 秒倒數,然後再 10 秒緩衝可 Ctrl+C)
@@ -866,3 +905,4 @@ if ($rb -match '^[Yy]') {
 }
 
 Write-Host ''
+if ($stage1Result -notmatch '^成功' -or $stage2Result -notmatch '^成功') { exit 2 }

@@ -59,9 +59,12 @@ if not exist "%PS1%" (
 )
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%PS1%"
+rem --- safety net: if the tool was killed or crashed, turn Defender protection back on.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -RestoreDefender
+set "RC=%errorlevel%"
 del /f /q "%PS1_DIR%\*.ps1" >nul 2>&1
 rd "%PS1_DIR%" >nul 2>&1
-exit /b 0
+exit /b %RC%
 
 #:PS1_FILE Mesa_OneClick_v1.4.ps1
 # =========================================================
@@ -104,6 +107,8 @@ exit /b 0
 #
 #  電腦小白只要雙擊 .bat 然後按一個按鈕就好。
 # =========================================================
+# -RestoreDefender:不開視窗,只還原上次沒還原的 Defender 設定(.bat 收尾用)
+param([switch]$RestoreDefender)
 
 $ErrorActionPreference = 'Stop'
 
@@ -123,12 +128,17 @@ Add-Type -AssemblyName System.Drawing
 $script:MesaDir       = 'C:\Mesa'
 $script:TempDir       = Join-Path $env:TEMP 'Mesa_OneClick'
 $script:Sevenzr       = Join-Path $script:TempDir '7zr.exe'
-$script:SevenzrURL    = 'https://www.7-zip.org/a/7zr.exe'
+# 固定版本 + 官方 GitHub 發行頁公布的 SHA-256(換版本時兩個要一起改)
+$script:SevenzrURL    = 'https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe'
+$script:SevenzrHash   = 'e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc'
 # v1.4:版本固定(不查 GitHub latest;26.2.6 msvc 沒有 OpenGL,見檔頭)
 # 大小是 GitHub asset.size 實數,下載/快取驗證照舊用 ±5% 容差
 $script:MesaVer       = '26.1.3'
 $script:MesaURL       = 'https://github.com/pal1000/mesa-dist-win/releases/download/26.1.3/mesa3d-26.1.3-release-msvc.7z'
 $script:MesaSize      = [long]68976104
+$script:MesaHash      = '6dd431f4620cea73970b13e3ffa94f721f2a3924306b8a4283c97648cdb6eb9c'
+# 先解壓到這裡,確認沒問題才換成 C:\Mesa
+$script:MesaNewDir    = 'C:\Mesa_new_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
 # 兩種渲染模式的環境變數組合:
 #   llvmpipe = 純 CPU 軟體渲染(最相容但很卡)
 #   d3d12    = OpenGL 翻譯成 D3D12 交給 GPU-PV 顯卡跑(有 GPU 加速,優先試這個)
@@ -160,8 +170,8 @@ function Get-SelectedMode {
     if ($radD3d12.Checked) { return 'd3d12' } else { return 'llvmpipe' }
 }
 
-# 我們關過 RTP 嗎?結束時要還原,不然會留下沒防護的系統
-$script:DefenderRTPDisabledByUs = $false
+# 我們動過的 Defender 設定記在登錄檔(當機也還在),還原確認成功才清掉
+$script:DefKey = 'HKLM:\SOFTWARE\Mesa_OneClick'
 
 if (-not (Test-Path $script:TempDir)) {
     New-Item -Path $script:TempDir -ItemType Directory -Force | Out-Null
@@ -209,6 +219,12 @@ function Get-DefenderInfo {
     }
 }
 
+function Set-DefenderRecord {
+    param([string]$Name, $Value, [string]$Type)
+    if (-not (Test-Path $script:DefKey)) { New-Item -Path $script:DefKey -Force -ErrorAction Stop | Out-Null }
+    New-ItemProperty -Path $script:DefKey -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+}
+
 function Add-DefenderExclusions {
     param([string[]]$Paths)
     try {
@@ -223,6 +239,9 @@ function Add-DefenderExclusions {
             continue
         }
         try {
+            # 先記下來再加,收尾時才知道哪些是我們加的
+            $rec = @((Get-ItemProperty $script:DefKey -ErrorAction SilentlyContinue).Exclusions | Where-Object { $_ })
+            Set-DefenderRecord 'Exclusions' ([string[]](@($rec) + $p | Select-Object -Unique)) 'MultiString'
             Add-MpPreference -ExclusionPath $p -ErrorAction Stop
             Log "  + 加入排除路徑: $p" '+'
         } catch {
@@ -246,17 +265,18 @@ function Prep-DefenderForInstall {
     }
 
     # 不管 Tamper 如何,先把 C:\Mesa + TempDir 加進排除路徑
-    Add-DefenderExclusions -Paths @($script:MesaDir, $script:TempDir)
+    Add-DefenderExclusions -Paths @($script:MesaDir, $script:MesaNewDir, $script:TempDir)
 
     # 試著關 RTP(Tamper 擋住會失敗,但已經有排除路徑當保險了)
     if ($info.RTPEnabled -and -not $info.TamperProtected) {
         try {
+            # 先記錄再關:就算狀態來不及更新或中途當掉,結束時都會還原
+            Set-DefenderRecord 'RTPOff' 1 'DWord'
             Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
             Start-Sleep -Milliseconds 800
             $after = Get-DefenderInfo
             if (-not $after.RTPEnabled) {
                 Log '  ✓ 即時防護已暫時關閉' '+'
-                $script:DefenderRTPDisabledByUs = $true
             } else {
                 Log '  ✗ 關閉指令送出後即時防護仍開著,改靠排除路徑' '!'
             }
@@ -271,21 +291,56 @@ function Prep-DefenderForInstall {
 }
 
 function Restore-DefenderAfterInstall {
-    if (-not $script:DefenderRTPDisabledByUs) { return }
-    Log '--- 還原 Windows Defender 即時防護 ---'
-    try {
-        Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop
-        Start-Sleep -Milliseconds 800
-        $after = Get-DefenderInfo
-        if ($after.RTPEnabled) {
-            Log '  ✓ 即時防護已恢復' '+'
-        } else {
-            Log '  ! 即時防護未恢復,請手動到 Windows 安全性開啟' '!'
-        }
-    } catch {
-        Log "  ✗ 恢復失敗: $($_.Exception.Message)" '!'
+    # 沒有紀錄 = 沒動過或已還原。確認還原成功才清紀錄,失敗的下次會再試
+    param([switch]$Quiet)
+    $rec = Get-ItemProperty $script:DefKey -ErrorAction SilentlyContinue
+    if (-not $rec) { return $true }
+    Log '--- 還原 Windows Defender 設定 ---'
+    $bad = @()
+    if ($rec.RTPOff) {
+        $on = $false
+        try {
+            Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop
+            for ($i = 0; $i -lt 10 -and -not $on; $i++) {
+                Start-Sleep -Milliseconds 800
+                $on = (Get-DefenderInfo).RTPEnabled
+            }
+            if ($on) { Remove-ItemProperty $script:DefKey -Name 'RTPOff' -ErrorAction Stop }
+        } catch { Log "  ✗ 恢復失敗: $($_.Exception.Message)" 'X' }
+        if ($on) { Log '  ✓ 即時防護已恢復' '+' }
+        else { $bad += '即時防護目前仍是關閉的!請到「Windows 安全性 → 病毒與威脅防護 → 管理設定」手動開啟' }
     }
-    $script:DefenderRTPDisabledByUs = $false
+    $left = @()
+    foreach ($p in @($rec.Exclusions | Where-Object { $_ })) {
+        try {
+            Remove-MpPreference -ExclusionPath $p -ErrorAction Stop
+            if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains $p) { throw '排除清單裡還看得到' }
+            Log "  - 移除排除路徑: $p" '+'
+        } catch {
+            Log "  ✗ 移除排除失敗 ($p): $($_.Exception.Message)" 'X'
+            $left += $p
+        }
+    }
+    if ($rec.Exclusions) {
+        # 只留沒移除成功的
+        if ($left.Count -gt 0) { Set-DefenderRecord 'Exclusions' ([string[]]$left) 'MultiString' }
+        else { Remove-ItemProperty $script:DefKey -Name 'Exclusions' -ErrorAction SilentlyContinue }
+    }
+    if ($left.Count -gt 0) { $bad += ('這些資料夾仍被 Defender 排除、不會掃描: ' + ($left -join ', ')) }
+    if ($bad.Count -eq 0) {
+        Remove-Item $script:DefKey -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    foreach ($b in $bad) { Log "  ! $b" 'X' }
+    if (-not $Quiet) {
+        [System.Windows.Forms.MessageBox]::Show(($bad -join "`n`n"), 'Defender 沒有完全還原', 'OK', 'Warning') | Out-Null
+    }
+    return $false
+}
+
+if ($RestoreDefender) {
+    function Log { param([string]$Msg, [string]$Level = 'INFO') Write-Host "[$Level] $Msg" }
+    if (Restore-DefenderAfterInstall) { exit 0 } else { exit 1 }
 }
 
 # =========================================================
@@ -546,7 +601,8 @@ function Test-ArchiveSize {
     param(
         [Parameter(Mandatory)][string]$Path,
         [long]$ExpectedSize = 0,
-        [long]$MinBytes = 10MB
+        [long]$MinBytes = 10MB,
+        [string]$ExpectedHash
     )
     if (-not (Test-Path $Path)) {
         return @{ OK = $false; Reason = '檔案不存在'; ActualSize = 0 }
@@ -564,13 +620,23 @@ function Test-ArchiveSize {
             return @{ OK = $false; Reason = $reason; ActualSize = $actual }
         }
     }
+    if ($ExpectedHash -and (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $ExpectedHash) {
+        return @{ OK = $false; Reason = 'SHA-256 與官方公布的不符,檔案可能被換過或損壞'; ActualSize = $actual }
+    }
     return @{ OK = $true; Reason = $null; ActualSize = $actual }
 }
 
 function Ensure-7zr {
     if (Test-Path $script:Sevenzr) {
-        Log '7zr.exe 已存在'
-        return $true
+        # 系統裝的 7-Zip 在 Program Files,不用驗;暫存的 7zr.exe 任何程式都能換掉,一定要驗
+        if ($script:Sevenzr -like 'C:\Program Files*') { return $true }
+        $chk = Test-ArchiveSize -Path $script:Sevenzr -MinBytes 1 -ExpectedHash $script:SevenzrHash
+        if ($chk.OK) {
+            Log '7zr.exe 已存在且驗證通過'
+            return $true
+        }
+        Log "暫存的 7zr.exe 不能用: $($chk.Reason),刪除後重新下載" '!'
+        Remove-Item $script:Sevenzr -Force
     }
     # 也檢查系統有沒有裝 7-Zip
     $sysSevenZ = @(
@@ -583,7 +649,12 @@ function Ensure-7zr {
         return $true
     }
     Log '下載 7zr.exe (約 600KB)...'
-    return (Download-File $script:SevenzrURL $script:Sevenzr)
+    if (-not (Download-File $script:SevenzrURL $script:Sevenzr)) { return $false }
+    $chk = Test-ArchiveSize -Path $script:Sevenzr -MinBytes 1 -ExpectedHash $script:SevenzrHash
+    if ($chk.OK) { return $true }
+    Log "下載的 7zr.exe 驗證失敗: $($chk.Reason)" 'X'
+    Remove-Item $script:Sevenzr -Force -ErrorAction SilentlyContinue
+    return $false
 }
 
 function Get-MesaURL {
@@ -602,9 +673,9 @@ function Do-DownloadMesa {
     Set-Progress 20
 
     if (Test-Path $archive) {
-        $chk = Test-ArchiveSize -Path $archive -ExpectedSize $info.Size
+        $chk = Test-ArchiveSize -Path $archive -ExpectedSize $info.Size -ExpectedHash $script:MesaHash
         if ($chk.OK) {
-            Log ("壓縮檔已存在且大小正常 ({0:N2} MB),跳過下載" -f ($chk.ActualSize / 1MB))
+            Log ("壓縮檔已存在且驗證通過 ({0:N2} MB),跳過下載" -f ($chk.ActualSize / 1MB))
         } else {
             Log "快取的壓縮檔有問題: $($chk.Reason)" '!'
             Log '刪除壞檔後重新下載...'
@@ -616,7 +687,7 @@ function Do-DownloadMesa {
         if (-not (Download-File $info.URL $archive)) { return $false }
         # 下載完再驗一次,擋住「下載階段沒爆但檔案不完整」的情況
         # (例如 Defender 一邊下載一邊把內容挖空、或 Cloudflare 中斷)
-        $chk = Test-ArchiveSize -Path $archive -ExpectedSize $info.Size
+        $chk = Test-ArchiveSize -Path $archive -ExpectedSize $info.Size -ExpectedHash $script:MesaHash
         if (-not $chk.OK) {
             Log "下載完成但檔案異常: $($chk.Reason)" 'X'
             Log '可能原因: 即時防護攔截 / 網路被切斷 / 磁碟空間不足' 'X'
@@ -627,15 +698,14 @@ function Do-DownloadMesa {
     }
     Set-Progress 60
 
-    if (Test-Path $script:MesaDir) {
-        Log "C:\Mesa 已存在,刪除舊版..."
-        Remove-Item $script:MesaDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    New-Item -Path $script:MesaDir -ItemType Directory -Force | Out-Null
+    # 先解壓到新資料夾,成功才換掉 C:\Mesa
+    $new = $script:MesaNewDir
+    if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+    New-Item -Path $new -ItemType Directory -Force | Out-Null
     Set-Progress 65
 
-    Log "解壓 $($info.Name) -> $($script:MesaDir) ..."
-    $args = @('x', $archive, "-o$($script:MesaDir)", '-y')
+    Log "解壓 $($info.Name) -> $new ..."
+    $args = @('x', $archive, "-o$new", '-y')
     # 把 stdout / stderr 都導到檔案,解壓失敗時撈出來印
     # 7zr 的錯誤訊息通常寫到 stdout(不是 stderr),所以兩個都要抓
     $stdoutFile = Join-Path $script:TempDir '7zr_stdout.log'
@@ -658,24 +728,43 @@ function Do-DownloadMesa {
             }
         }
         Log '常見原因: .7z 檔損壞 / Defender 解壓途中攔 DLL / 磁碟空間 / 沒有寫入權限' 'X'
+        Log '原本的 C:\Mesa 沒有變動' 'X'
+        Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue
         return $false
     }
     Set-Progress 90
 
     # 有些 7z 解壓後會有一層子資料夾 mesa3d-XX.X.X\,要扁平化
-    $sub = Get-ChildItem $script:MesaDir -Directory -ErrorAction SilentlyContinue |
+    $sub = Get-ChildItem $new -Directory -ErrorAction SilentlyContinue |
            Where-Object { $_.Name -like 'mesa3d-*' -or $_.Name -like 'mesa-dist*' } |
            Select-Object -First 1
     if ($sub) {
         Log "扁平化子資料夾 $($sub.Name)..."
-        Get-ChildItem $sub.FullName -Force | Move-Item -Destination $script:MesaDir -Force
+        Get-ChildItem $sub.FullName -Force | Move-Item -Destination $new -Force
         Remove-Item $sub.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    if (-not (Test-Path (Join-Path $script:MesaDir 'x64\opengl32.dll'))) {
-        Log "解壓後找不到 x64\opengl32.dll,可能壓縮檔結構不對" 'X'
+    if (-not (Test-Path (Join-Path $new 'x64\opengl32.dll'))) {
+        Log "解壓後找不到 x64\opengl32.dll,可能壓縮檔結構不對。原本的 C:\Mesa 沒有變動" 'X'
+        Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue
         return $false
     }
+
+    $oldDir = $null
+    try {
+        if (Test-Path $script:MesaDir) {
+            $bak = $script:MesaDir + '_old_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
+            Rename-Item $script:MesaDir (Split-Path $bak -Leaf) -ErrorAction Stop
+            $oldDir = $bak
+        }
+        Rename-Item $new (Split-Path $script:MesaDir -Leaf) -ErrorAction Stop
+    } catch {
+        Log "無法換上新的 C:\Mesa: $($_.Exception.Message)" 'X'
+        if ($oldDir) { Rename-Item $oldDir (Split-Path $script:MesaDir -Leaf) }
+        Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    if ($oldDir) { Log "原本的 C:\Mesa 已改名為 $oldDir,確認不需要後可自行刪除" '!' }
     Set-Progress 100
     Log "Mesa 部署完成: $($script:MesaDir)" '+'
     Update-MesaStatus | Out-Null
@@ -765,17 +854,22 @@ function Deploy-Mesa-To {
     # 某顆 DLL 到底是「原本就有」還是「Mesa 新增的」)
     $backupRoot = Join-Path $GameFolder '_MesaBackup'
     $dllsToBackup = @('opengl32.dll','libgallium_wgl.dll','d3d10sw.dll','dxil.dll','libglapi.dll','graw.dll')
-    foreach ($d in $dllsToBackup) {
-        $src = Join-Path $GameFolder $d
-        if (Test-Path $src) {
-            if (-not (Test-Path $backupRoot)) {
-                New-Item -Path $backupRoot -ItemType Directory -Force | Out-Null
-            }
-            $dst = Join-Path $backupRoot $d
-            if (-not (Test-Path $dst)) {
-                Copy-Item $src $dst -Force
+    # 第一次部署才備份(沒東西可備份也要建資料夾),之後再部署時遊戲裡的已經是 Mesa,不能當原始檔
+    if (-not (Test-Path $backupRoot)) {
+        # 舊版工具部署過但沒留備份:現有的就是 Mesa,只建空資料夾
+        $gl = Join-Path $GameFolder 'opengl32.dll'
+        $byOldTool = (Test-Path (Join-Path $GameFolder '*.exe.local')) -and (Test-Path $gl) -and
+                     ((Get-Item $gl).VersionInfo.CompanyName -match 'Mesa')
+        # 先備份到暫名,全部成功才改成正式名稱
+        $tmpBackup = $backupRoot + '_tmp'
+        New-Item -Path $tmpBackup -ItemType Directory -Force | Out-Null
+        if (-not $byOldTool) {
+            foreach ($d in $dllsToBackup) {
+                $src = Join-Path $GameFolder $d
+                if (Test-Path $src) { Copy-Item $src (Join-Path $tmpBackup $d) -Force }
             }
         }
+        Rename-Item $tmpBackup (Split-Path $backupRoot -Leaf)
     }
 
     # 複製 Mesa DLL
@@ -819,18 +913,30 @@ function Restore-Mesa-From {
     $keyDlls = @('opengl32.dll','libgallium_wgl.dll','d3d10sw.dll','dxil.dll','libglapi.dll','graw.dll')
     $restored = 0
     $removed = 0
+    $failed = 0
     foreach ($d in $keyDlls) {
         $dst = Join-Path $GameFolder $d
         $bak = Join-Path $backupRoot $d
-        if (Test-Path $bak) {
-            # 有備份 = 部署前這台機器本來就有這顆 DLL,還原回去
-            Copy-Item $bak $dst -Force
-            $restored++
-        } elseif (Test-Path $dst) {
-            # 沒備份但檔案存在 = Mesa 部署時新增的,直接刪除
-            Remove-Item $dst -Force -ErrorAction SilentlyContinue
-            $removed++
+        try {
+            if (Test-Path $bak) {
+                # 有備份 = 部署前這台機器本來就有這顆 DLL,還原回去
+                Copy-Item $bak $dst -Force -ErrorAction Stop
+                $restored++
+            } elseif (Test-Path $dst) {
+                # 沒備份但檔案存在 = Mesa 部署時新增的,直接刪除
+                Remove-Item $dst -Force -ErrorAction Stop
+                $removed++
+            }
+        } catch {
+            Log "  ✗ $d 還原失敗: $($_.Exception.Message)" 'X'
+            $failed++
         }
+    }
+    if ($failed -gt 0) {
+        # 備份和 .exe.local 先留著,關掉遊戲後才能再還原一次
+        Log "  有 $failed 個 DLL 沒還原(遊戲可能還開著)。請關閉遊戲後再按一次還原" 'X'
+        $script:RestoreFailed++
+        return
     }
     if (Test-Path $backupRoot) {
         Remove-Item $backupRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -916,7 +1022,7 @@ $btnDownloadMesa.Add_Click({
         if ($chkAutoDefender.Checked) { Prep-DefenderForInstall }
         Do-DownloadMesa | Out-Null
     } finally {
-        if ($chkAutoDefender.Checked) { Restore-DefenderAfterInstall }
+        Restore-DefenderAfterInstall | Out-Null
         $btnDownloadMesa.Enabled = $true
         Set-Progress 0
     }
@@ -1002,6 +1108,7 @@ $btnRestore.Add_Click({
     $btnRestore.Enabled = $false
     try {
         Log '========== 一鍵還原開始 ==========' '+'
+        $script:RestoreFailed = 0
         $i = 0
         foreach ($g in $games) {
             $i++
@@ -1012,6 +1119,12 @@ $btnRestore.Add_Click({
 
         Log '移除系統環境變數'
         Set-EnvVars -Remove $true
+
+        if ($script:RestoreFailed -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show("有 $($script:RestoreFailed) 個遊戲沒有還原成功。請關閉遊戲後再按一次「一鍵還原」。", '還原未完成', 'OK', 'Warning') | Out-Null
+            Log '========== 一鍵還原未完成 ==========' 'X'
+            return
+        }
 
         $ask2 = [System.Windows.Forms.MessageBox]::Show(
             "還原完成!`n`n要立刻重啟 explorer.exe 嗎?(讓環境變數異動生效)",
@@ -1067,6 +1180,9 @@ $btnOneClick.Add_Click({
         Log '步驟 3: 寫入系統環境變數'
         Set-EnvVars -Remove $false
 
+        # 先還原 Defender,不要讓防護在等使用者按按鈕時一直關著
+        Restore-DefenderAfterInstall | Out-Null
+
         # 4. 詢問重啟 explorer
         $ask = [System.Windows.Forms.MessageBox]::Show(
             "全部完成!`n`n要立刻重啟 explorer.exe 嗎?(讓 Purple 繼承新環境變數)",
@@ -1077,7 +1193,7 @@ $btnOneClick.Add_Click({
         Log '接下來:開 Purple 啟動天堂 Classic,進遊戲後點「驗證」' '+'
     } finally {
         # 5. (v1.1) 不管成功或失敗都要把 Defender 還原
-        if ($chkAutoDefender.Checked) { Restore-DefenderAfterInstall }
+        Restore-DefenderAfterInstall | Out-Null
         $btnOneClick.Enabled = $true
         Set-Progress 0
     }
@@ -1099,15 +1215,15 @@ $form.Add_Shown({
     } else {
         Log '管理員權限 OK' '+'
     }
+    # 上次當機或斷電沒還原的,這裡補還原
+    if ($isAdmin) { Restore-DefenderAfterInstall | Out-Null }
     Update-MesaStatus | Out-Null
     Scan-Games
 })
 
 # v1.1: 萬一使用者在安裝途中按 X 關掉視窗,還是要把 RTP 還原
 $form.Add_FormClosing({
-    if ($script:DefenderRTPDisabledByUs) {
-        Restore-DefenderAfterInstall
-    }
+    Restore-DefenderAfterInstall -Quiet | Out-Null
 })
 
 # 顯示

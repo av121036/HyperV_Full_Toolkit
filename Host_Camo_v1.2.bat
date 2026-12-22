@@ -275,7 +275,20 @@ foreach ($vm in $selectedVms) {
     # --- 設定靜態 MAC ---
     W-Step '設定靜態 MAC 位址'
     try {
-        Get-VMNetworkAdapter -VMName $vm.Name | Set-VMNetworkAdapter -StaticMacAddress $macRaw -ErrorAction Stop
+        # 多張網卡時每張 MAC 必須不同,第二張起重新產生尾段
+        $usedMacs = @()
+        foreach ($nic in @(Get-VMNetworkAdapter -VMName $vm.Name)) {
+            $nicMac = $macRaw
+            while ($usedMacs -contains $nicMac) {
+                $nicMac = $brand.Raw + (-join (1..6 | ForEach-Object { '{0:X}' -f (Get-Random -Maximum 16) }))
+            }
+            $nic | Set-VMNetworkAdapter -StaticMacAddress $nicMac -ErrorAction Stop
+            $usedMacs += $nicMac
+        }
+        if ($usedMacs.Count -gt 1) {
+            $macFormatted = @($usedMacs | ForEach-Object { $_ -replace '(.{2})(?!$)', '$1-' }) -join ' / '
+            $rec.MAC = $macFormatted
+        }
         W-OK ('MAC 已設為 ' + $macFormatted)
     } catch {
         W-Err ('MAC 設定失敗:' + $_.Exception.Message)

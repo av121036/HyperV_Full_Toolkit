@@ -115,11 +115,41 @@ function Format-GB {
 #  安全檢查:這台 VM 的磁碟能不能動?
 #  ⚠ 資料保護的關鍵。有檢查點/差異磁碟時動 VHDX 會讓整條鏈報廢。
 # =============================================================================
+# 父碟路徑 -> 使用它的 VM 名稱(含檢查點的磁碟)。寫入父碟會讓底下的差異磁碟全部損壞。
+function Get-ParentVhdUse {
+    $use = @{}
+    foreach ($vm in @(Get-VM -ErrorAction Stop)) {
+        $drives = @()
+        try {
+            $drives += @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
+            foreach ($s in @(Get-VMSnapshot -VM $vm -ErrorAction Stop)) {
+                $drives += @(Get-VMHardDiskDrive -VMSnapshot $s -ErrorAction Stop)
+            }
+        } catch {
+            Write-L "讀不到 VM「$($vm.Name)」的磁碟清單,無法確認它有沒有用到別的 VHDX 當父碟:$($_.Exception.Message)" 'WARN'
+        }
+        foreach ($d in $drives) {
+            $p = $d.Path
+            if (-not $p -or $null -ne $d.DiskNumber) { continue }   # 空的或直通實體磁碟
+            try {
+                while ($p) {
+                    $p = (Get-VHD -Path $p -ErrorAction Stop).ParentPath
+                    if ($p) { $use[$p] = $vm.Name }
+                }
+            } catch {
+                Write-L "讀不到 VM「$($vm.Name)」的磁碟鏈($p),無法確認它的父碟:$($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
+    return $use
+}
+
 function Get-VmDiskInfo {
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [hashtable]$ParentUse)
 
     $info = [PSCustomObject]@{
         Name        = $Name
+        VM          = $null
         State       = $null
         DiskPath    = $null
         VhdType     = $null
@@ -131,15 +161,20 @@ function Get-VmDiskInfo {
     }
 
     try {
-        $vm = Get-VM -Name $Name -ErrorAction Stop
+        # 名稱要完全相同(不用 -Name,避免 [ ] * 被當萬用字元而對到別台)
+        $vm = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -eq $Name })
+        if ($vm.Count -eq 0) { throw '沒有這個名稱的 VM' }
+        if ($vm.Count -gt 1) { throw "有 $($vm.Count) 台 VM 同名,無法判斷是哪一台,請先改名" }
+        $vm = $vm[0]
     } catch {
         $info.BlockReason = "找不到 VM「$Name」:$($_.Exception.Message)"
         return $info
     }
+    $info.VM = $vm
     $info.State = [string]$vm.State
 
-    $info.Checkpoints = @(Get-VMSnapshot -VMName $Name -ErrorAction SilentlyContinue).Count
-    $disks = @(Get-VMHardDiskDrive -VMName $Name -ErrorAction SilentlyContinue)
+    $info.Checkpoints = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue).Count
+    $disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)
 
     if ($disks.Count -eq 0) {
         $info.BlockReason = '這台 VM 沒有掛任何虛擬硬碟。'
@@ -173,6 +208,11 @@ function Get-VmDiskInfo {
         $info.BlockReason = "虛擬硬碟是差異磁碟(父檔:$($vhd.ParentPath)),已擋下。"
         return $info
     }
+    if ($null -eq $ParentUse) { $ParentUse = Get-ParentVhdUse }
+    if ($ParentUse.ContainsKey($info.DiskPath)) {
+        $info.BlockReason = "這個 VHDX 是 VM「$($ParentUse[$info.DiskPath])」差異磁碟/檢查點的父碟,改動它會讓那些磁碟全部損壞,已擋下。"
+        return $info
+    }
     if ($info.State -eq 'Off' -and $vhd.Attached) {
         $info.BlockReason = '這個 VHDX 目前已被掛載/佔用中(Attached=True)。請先卸載(Dismount-VHD)再試。'
         return $info
@@ -183,8 +223,9 @@ function Get-VmDiskInfo {
 }
 
 function Show-VmList {
+    $parentUse = Get-ParentVhdUse
     $rows = foreach ($vm in @(Get-VM | Sort-Object Name)) {
-        $i = Get-VmDiskInfo -Name $vm.Name
+        $i = Get-VmDiskInfo -Name $vm.Name -ParentUse $parentUse
         [PSCustomObject]@{
             VM       = $i.Name
             狀態     = $i.State
@@ -387,13 +428,13 @@ function Invoke-VmDiskExpand {
         }
         Write-L '正常關機中(等 VM 內的 Windows 自己關,不強制斷電)...' 'STEP'
         try {
-            Stop-VM -Name $Name -ErrorAction Stop
+            Stop-VM -VM $info.VM -ErrorAction Stop
         } catch {
             Write-L "關機失敗:$($_.Exception.Message)" 'ERR'
             Write-L '請到 VM 內手動關機後再執行一次(本工具不會強制斷電)。'
             return $false
         }
-        if ((Get-VM -Name $Name).State -ne 'Off') {
+        if ((Get-VM -Id $info.VM.Id).State -ne 'Off') {
             Write-L 'VM 沒有進入關機狀態,已中止。' 'ERR'
             return $false
         }
@@ -407,8 +448,10 @@ function Invoke-VmDiskExpand {
         $num = Mount-VmDisk -VhdPath $info.DiskPath -ReadOnly
         $mounted = $true
         $layout = Get-DiskLayout -DiskNumber $num
-        [void](Dismount-VmDisk -VhdPath $info.DiskPath)
-        $mounted = $false
+        $mounted = $false   # Dismount-VmDisk 自己會重試,失敗就不必在 finally 再試一次
+        if (-not (Dismount-VmDisk -VhdPath $info.DiskPath)) {
+            throw '唯讀檢查後無法卸載 VHDX,已中止。磁碟內容沒有變動,但 VHDX 還掛在主機上,請先卸載再開 VM。'
+        }
 
         if ($layout.Foreign.Count -gt 0) {
             $nums = ($layout.Foreign | ForEach-Object { $_.PartitionNumber }) -join ','
@@ -432,7 +475,7 @@ function Invoke-VmDiskExpand {
             $ans = Read-Host '      確定執行?(Y/N)'
             if ($ans -notmatch '^[Yy]') {
                 Write-L '已取消,沒有變動任何東西。' 'WARN'
-                if ($wasRunning) { Start-VM -Name $Name -ErrorAction SilentlyContinue; Write-L 'VM 已重新啟動' }
+                if ($wasRunning) { Start-VM -VM $info.VM -ErrorAction SilentlyContinue; Write-L 'VM 已重新啟動' }
                 return $false
             }
         }
@@ -481,7 +524,7 @@ function Invoke-VmDiskExpand {
     if ($wasRunning) {
         if ($ok) {
             Write-L '重新啟動 VM ...' 'STEP'
-            try { Start-VM -Name $Name -ErrorAction Stop; Write-L '已啟動' 'OK' }
+            try { Start-VM -VM $info.VM -ErrorAction Stop; Write-L '已啟動' 'OK' }
             catch { Write-L "啟動失敗:$($_.Exception.Message)" 'ERR' }
         } else {
             Write-L 'VM 原本是開機狀態,因為流程失敗所以沒有自動開回去,請先看上面的錯誤。' 'WARN'
@@ -507,11 +550,14 @@ if ($ListOnly) {
     exit 0
 }
 
+# powershell -File 會把「2,3」當成一個字串傳進來,這裡拆開
+$VMName = @($VMName -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 # --- 互動模式:沒給 VM 名稱就問 ---
 if (-not $VMName -or $VMName.Count -eq 0) {
     Show-VmList
     $raw = Read-Host '要擴充哪一台 VM?(可用逗號分隔多台,直接 Enter 取消)'
-    $VMName = @($raw -split '[,\s]+' | Where-Object { $_ })
+    $VMName = @($raw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($VMName.Count -eq 0) { Write-L '已取消'; exit 0 }
 }
 if ($TargetGB -le 0 -and $AddGB -lt 0) {

@@ -11,7 +11,6 @@ rem
 rem  No arguments = GUI. With arguments = command line engine, e.g.
 rem    VM_FileSync_v1.0.bat -ListOnly
 rem    VM_FileSync_v1.0.bat -VMName 2,3 -Dest 'C:\VMShare' -DryRun
-rem  Use single quotes around paths.
 setlocal
 set "VFS_ARGS=%*"
 set "VFS_SELF=%~f0"
@@ -36,7 +35,7 @@ rd "%PS1_DIR%" >nul 2>&1
 exit /b %RC%
 
 :cli
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& (Join-Path $env:PS1_DIR 'VM_FileSync_v1.0.ps1') %*; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$global:LASTEXITCODE=1; Invoke-Expression ('& (Join-Path $env:PS1_DIR ''VM_FileSync_v1.0.ps1'') ' + $env:VFS_ARGS); exit $LASTEXITCODE"
 set "RC=%errorlevel%"
 del /f /q "%PS1_DIR%\*.ps1" >nul 2>&1
 rd "%PS1_DIR%" >nul 2>&1
@@ -123,8 +122,9 @@ if ($SelfTest) {
     try {
         Import-Module Hyper-V -ErrorAction Stop
         $vms = @(Get-VM -ErrorAction Stop | Sort-Object Name)
+        $parentUse = Get-ParentVhdUse
         foreach ($v in $vms) {
-            $i = Get-VmSyncInfo -Name $v.Name
+            $i = Get-VmSyncInfo -Name $v.Name -ParentUse $parentUse
             $mark = '可同步'
             if (-not $i.Safe) { $mark = '擋下: ' + $i.BlockReason }
             Write-Host ('  ' + $i.Name + ' 狀態=' + $i.State + ' 路線=' + $i.Route + '  ' + $mark)
@@ -357,10 +357,12 @@ function Refresh-VMList {
         Log-Info '請確認是用「以系統管理員身分執行」開啟本工具'
         return
     }
+    $parentUse = $null
+    try { $parentUse = Get-ParentVhdUse } catch { Log-Warn ('父碟檢查失敗: ' + $_.Exception.Message) }
     foreach ($vm in $vms) {
         $info = $null
         try {
-            $info = Get-VmSyncInfo -Name $vm.Name
+            $info = Get-VmSyncInfo -Name $vm.Name -ParentUse $parentUse
         } catch {
             $info = [PSCustomObject]@{ Name = $vm.Name; State = [string]$vm.State; Route = $null; Safe = $false; BlockReason = ('查詢失敗: ' + $_.Exception.Message) }
         }
@@ -544,11 +546,41 @@ function Invoke-Native {
 #  回傳物件 { Name State DiskPath Safe BlockReason Warnings }
 #  ⚠ 這是資料保護的關鍵。掛錯差異磁碟鏈會讓整條鏈報廢。
 # =============================================================================
+# 父碟路徑 -> 使用它的 VM 名稱(含檢查點的磁碟)。寫入父碟會讓底下的差異磁碟全部損壞。
+function Get-ParentVhdUse {
+    $use = @{}
+    foreach ($vm in @(Get-VM -ErrorAction Stop)) {
+        $drives = @()
+        try {
+            $drives += @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
+            foreach ($s in @(Get-VMSnapshot -VM $vm -ErrorAction Stop)) {
+                $drives += @(Get-VMHardDiskDrive -VMSnapshot $s -ErrorAction Stop)
+            }
+        } catch {
+            Write-L "讀不到 VM「$($vm.Name)」的磁碟清單,無法確認它有沒有用到別的 VHDX 當父碟:$($_.Exception.Message)" 'WARN'
+        }
+        foreach ($d in $drives) {
+            $p = $d.Path
+            if (-not $p -or $null -ne $d.DiskNumber) { continue }   # 空的或直通實體磁碟
+            try {
+                while ($p) {
+                    $p = (Get-VHD -Path $p -ErrorAction Stop).ParentPath
+                    if ($p) { $use[$p] = $vm.Name }
+                }
+            } catch {
+                Write-L "讀不到 VM「$($vm.Name)」的磁碟鏈($p),無法確認它的父碟:$($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
+    return $use
+}
+
 function Get-VmSyncInfo {
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [hashtable]$ParentUse)
 
     $info = [PSCustomObject]@{
         Name        = $Name
+        VM          = $null
         State       = $null
         DiskPath    = $null
         DiskCount   = 0
@@ -562,11 +594,16 @@ function Get-VmSyncInfo {
     }
 
     try {
-        $vm = Get-VM -Name $Name -ErrorAction Stop
+        # 名稱要完全相同(不用 -Name,避免 [ ] * 被當萬用字元而對到別台)
+        $vm = @(Get-VM -ErrorAction Stop | Where-Object { $_.Name -eq $Name })
+        if ($vm.Count -eq 0) { throw '沒有這個名稱的 VM' }
+        if ($vm.Count -gt 1) { throw "有 $($vm.Count) 台 VM 同名,無法判斷是哪一台,請先改名" }
+        $vm = $vm[0]
     } catch {
         $info.BlockReason = "找不到 VM「$Name」:$($_.Exception.Message)"
         return $info
     }
+    $info.VM = $vm
     $info.State = [string]$vm.State
 
     # --- 路線判定 ---
@@ -584,11 +621,11 @@ function Get-VmSyncInfo {
     }
 
     # --- 檢查點防呆(只對離線路線致命)---
-    $snaps = @(Get-VMSnapshot -VMName $Name -ErrorAction SilentlyContinue)
+    $snaps = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue)
     $info.Checkpoints = $snaps.Count
 
     # --- 磁碟 ---
-    $disks = @(Get-VMHardDiskDrive -VMName $Name -ErrorAction SilentlyContinue)
+    $disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)
     $info.DiskCount = $disks.Count
 
     if ($info.Route -eq 'offline') {
@@ -617,6 +654,11 @@ function Get-VmSyncInfo {
         }
         if ($info.VhdType -eq 'Differencing') {
             $info.BlockReason = "虛擬硬碟是差異磁碟(父檔:$($info.ParentPath))。寫入差異鏈有毀損風險,已擋下。"
+            return $info
+        }
+        if ($null -eq $ParentUse) { $ParentUse = Get-ParentVhdUse }
+        if ($ParentUse.ContainsKey($info.DiskPath)) {
+            $info.BlockReason = "這個 VHDX 是 VM「$($ParentUse[$info.DiskPath])」差異磁碟/檢查點的父碟,寫入它會讓那些磁碟全部損壞,已擋下。"
             return $info
         }
         if ($vhd.Attached) {
@@ -744,8 +786,11 @@ function Set-GuestExclusionOffline {
             Write-L "已建立 $macDir"
         }
 
-        $entry = New-PolEntry -Key 'Software\Policies\Microsoft\Windows Defender\Exclusions\Paths' `
-                              -ValueName $GuestPath -Type 4 -Data ([byte[]]@(0, 0, 0, 0))
+        # 對應 WindowsDefender.admx 的「路徑排除」:啟用值 Exclusions_Paths=1(DWORD),清單值為 REG_SZ "0"
+        $polKey   = 'Software\Policies\Microsoft\Windows Defender\Exclusions'
+        $enable   = New-PolEntry -Key $polKey -ValueName 'Exclusions_Paths' -Type 4 -Data ([BitConverter]::GetBytes([int]1))
+        $pathItem = New-PolEntry -Key "$polKey\Paths" -ValueName $GuestPath -Type 1 -Data ([System.Text.Encoding]::Unicode.GetBytes("0`0"))
+        $entry    = [byte[]]($enable + $pathItem)
 
         $existing = $null
         if (Test-Path $polFile) {
@@ -754,7 +799,7 @@ function Set-GuestExclusionOffline {
                 $existing[0] -eq 0x50 -and $existing[1] -eq 0x52 -and
                 $existing[2] -eq 0x65 -and $existing[3] -eq 0x67) {
                 if (Test-BytesContain -Haystack $existing -Needle $entry) {
-                    Write-L "VM 內排除原則已存在,略過:$GuestPath" 'OK'
+                    Write-L "VM 內排除原則已存在,略過:$GuestPath"
                     return $true
                 }
                 # 備份後附加,絕不改動既有位元組
@@ -786,8 +831,8 @@ function Set-GuestExclusionOffline {
         }
 
         Update-GptIni -GptPath $gptFile
-        Write-L "VM 內 Defender 排除已寫入群組原則檔:$GuestPath" 'OK'
-        Write-L 'ⓘ 這條排除在 VM「下次開機」時才由群組原則套用生效。' 'WARN'
+        Write-L "VM 內 Defender 排除已寫入群組原則檔:$GuestPath"
+        Write-L 'ⓘ 這條排除要等 VM「下次開機」由群組原則套用,本工具無法確認是否生效。請在 VM 內用系統管理員 PowerShell 執行 (Get-MpPreference).ExclusionPath 確認。' 'WARN'
         return $true
 
     } catch {
@@ -796,7 +841,7 @@ function Set-GuestExclusionOffline {
     }
 }
 
-# 群組原則用戶端靠 gpt.ini 的 Version 判斷要不要重新套用;機器端版本在高 16 位元。
+# 群組原則用戶端靠 gpt.ini 的 Version 判斷要不要重新套用;版本號的低 16 位元是機器端、高 16 位元是使用者端(MS-GPOL)。
 function Update-GptIni {
     param([Parameter(Mandatory)][string]$GptPath)
 
@@ -804,27 +849,32 @@ function Update-GptIni {
     $cse = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]'
 
     if (-not (Test-Path $GptPath)) {
-        $content = "[General]`r`ngPCMachineExtensionNames=$cse`r`nVersion=65536`r`n"
+        $content = "[General]`r`ngPCMachineExtensionNames=$cse`r`nVersion=1`r`n"
         [System.IO.File]::WriteAllText($GptPath, $content, [System.Text.Encoding]::ASCII)
-        Write-L '已建立 gpt.ini(版本 65536)'
+        Write-L '已建立 gpt.ini(版本 1)'
         return
     }
 
     $lines   = @(Get-Content $GptPath -ErrorAction Stop)
-    $newVer  = 65536
+    $newVer  = 1
     $hasVer  = $false
     $hasCse  = $false
     $result  = @()
     foreach ($line in $lines) {
         if ($line -match '^\s*Version\s*=\s*(\d+)') {
-            # 機器端版本 +1(高 16 位元 +65536),使用者端維持不動
-            $newVer  = [int]$Matches[1] + 65536
+            # 機器端版本(低 16 位元)+1,使用者端(高 16 位元)維持不動
+            $oldVer  = [long]$Matches[1]
+            $machine = ($oldVer % 65536) + 1
+            if ($machine -gt 65535) { $machine = 1 }
+            $newVer  = $oldVer - ($oldVer % 65536) + $machine
             $result += "Version=$newVer"
             $hasVer  = $true
         } elseif ($line -match '^\s*gPCMachineExtensionNames\s*=') {
             $hasCse = $true
             if ($line -notmatch '35378EAC-683F-11D2-A89A-00C04FBBCFA2') {
-                $result += ($line.TrimEnd() + $cse)
+                # 規格要求各組 GUID 依序排列
+                $sets = @([regex]::Matches($line + $cse, '\[[^\]]*\]') | ForEach-Object { $_.Value.ToUpperInvariant() } | Sort-Object)
+                $result += ('gPCMachineExtensionNames=' + ($sets -join ''))
             } else {
                 $result += $line
             }
@@ -872,49 +922,59 @@ function Set-GuestExclusionOnline {
 #  掛載 / 卸載
 # =============================================================================
 function Mount-VmSystemDisk {
-    param([Parameter(Mandatory)][string]$VhdPath)
+    param([Parameter(Mandatory)][string]$VhdPath, [switch]$ReadOnly)
 
     Write-L "掛載 VHDX:$VhdPath" 'STEP'
-    $disk = Mount-VHD -Path $VhdPath -Passthru -ErrorAction Stop
-    Start-Sleep -Seconds 2
-
+    $disk = Mount-VHD -Path $VhdPath -ReadOnly:$ReadOnly -Passthru -ErrorAction Stop
+    $done = $false
     try {
-        $d = Get-Disk -Number $disk.DiskNumber -ErrorAction Stop
-        if ($d.IsOffline) {
-            Set-Disk -Number $disk.DiskNumber -IsOffline $false -ErrorAction Stop
+        Start-Sleep -Seconds 2
+
+        try {
+            $d = Get-Disk -Number $disk.DiskNumber -ErrorAction Stop
+            if ($d.IsOffline) {
+                Set-Disk -Number $disk.DiskNumber -IsOffline $false -ErrorAction Stop
+                Start-Sleep -Seconds 1
+            }
+        } catch {
+            Write-L "磁碟上線檢查略過:$($_.Exception.Message)"
+        }
+
+        # 系統分割區 = 裡面有 Windows\System32 的那個(不能用大小判斷,資料分割區可能更大)
+        $parts = @(Get-Partition -DiskNumber $disk.DiskNumber -ErrorAction Stop | Where-Object {
+                $hit = $false
+                foreach ($ap in @($_.AccessPaths)) {
+                    if ($ap -like '\\?\Volume*' -and [IO.Directory]::Exists($ap + 'Windows\System32')) { $hit = $true }
+                }
+                $hit
+            })
+        if ($parts.Count -ne 1) {
+            throw "找不到唯一的 Windows 系統分割區(找到 $($parts.Count) 個)。可能是 BitLocker 加密、磁碟離線或非 Windows 系統"
+        }
+
+        $sys = $parts[0]
+        if (-not $sys.DriveLetter) {
+            Add-PartitionAccessPath -DiskNumber $disk.DiskNumber -PartitionNumber $sys.PartitionNumber -AssignDriveLetter -ErrorAction Stop
             Start-Sleep -Seconds 1
+            $sys = Get-Partition -DiskNumber $disk.DiskNumber -PartitionNumber $sys.PartitionNumber -ErrorAction Stop
+            if (-not $sys.DriveLetter) { throw '系統分割區指派磁碟機代號失敗' }
         }
-    } catch {
-        Write-L "磁碟上線檢查略過:$($_.Exception.Message)"
+        $drive = "$($sys.DriveLetter):"
+        Write-L "已掛載到 $drive" 'OK'
+
+        try {
+            $vol = Get-Volume -DriveLetter $sys.DriveLetter -ErrorAction SilentlyContinue
+            if ($vol) {
+                Write-L ('VM 系統碟剩餘空間:{0:N1} GB / {1:N1} GB' -f ($vol.SizeRemaining / 1GB), ($vol.Size / 1GB))
+            }
+        } catch {}
+
+        $done = $true
+        return $drive
+    } finally {
+        # 掛載後任何一步失敗都要卸載,否則 VM 會開不了機
+        if (-not $done) { [void](Dismount-VmSystemDisk -VhdPath $VhdPath) }
     }
-
-    # 系統分割區 = 最大的那個資料分割區
-    $parts = @(Get-Partition -DiskNumber $disk.DiskNumber |
-        Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } |
-        Sort-Object Size -Descending)
-    if ($parts.Count -eq 0) { throw '掛載後找不到可用的分割區' }
-
-    $sys = $parts[0]
-    if (-not $sys.DriveLetter) {
-        Add-PartitionAccessPath -DiskNumber $disk.DiskNumber -PartitionNumber $sys.PartitionNumber -AssignDriveLetter -ErrorAction Stop
-        Start-Sleep -Seconds 1
-        $sys = Get-Partition -DiskNumber $disk.DiskNumber -PartitionNumber $sys.PartitionNumber
-    }
-    $drive = "$($sys.DriveLetter):"
-
-    if (-not (Test-Path (Join-Path $drive 'Windows'))) {
-        throw "掛載到 $drive,但找不到 $drive\Windows,這顆不是系統碟"
-    }
-    Write-L "已掛載到 $drive" 'OK'
-
-    try {
-        $vol = Get-Volume -DriveLetter $sys.DriveLetter -ErrorAction SilentlyContinue
-        if ($vol) {
-            Write-L ('VM 系統碟剩餘空間:{0:N1} GB / {1:N1} GB' -f ($vol.SizeRemaining / 1GB), ($vol.Size / 1GB))
-        }
-    } catch {}
-
-    return $drive
 }
 
 function Dismount-VmSystemDisk {
@@ -953,7 +1013,13 @@ function Invoke-Robocopy {
     $mode    = '/E'
     if ($UseMirror) { $mode = '/MIR' }
 
-    $rcArgs = '"{0}" "{1}" {2} /R:1 /W:2 /MT:16 /XJ /NFL /NDL /NJH /NJS /NC /NS /NP /LOG:"{3}"' -f $From, $To, $mode, $logFile
+    # 鏡像會刪檔,log 要留下明細
+    $quiet = '/NFL /NDL /NC'
+    if ($UseMirror) { $quiet = '' }
+
+    # 結尾的 \ 要多補一個,否則 \" 會被當成跳脫的引號
+    $rcArgs = '"{0}" "{1}" {2} /R:1 /W:2 /MT:16 /XJ {3} /NJH /NJS /NS /NP /LOG:"{4}"' -f `
+        ($From -replace '\\$', '\\'), ($To -replace '\\$', '\\'), $mode, $quiet, $logFile
     Write-L "robocopy $mode ..." 'STEP'
 
     $p = Start-Process robocopy.exe -ArgumentList $rcArgs -WindowStyle Hidden -PassThru
@@ -970,10 +1036,80 @@ function Invoke-Robocopy {
             default { "code=$code" }
         }
         Write-L "複製完成($tagTxt)" 'OK'
+        if ($UseMirror) { Write-L "鏡像的複製/刪除明細:$logFile" }
         return $true
     }
     Write-L "robocopy 失敗(code=$code),詳見 $logFile" 'ERR'
     return $false
+}
+
+# 鏡像乾跑:列出 robocopy /MIR 會刪除的項目(/L 只列不動)。失敗回傳 $false
+function Show-MirrorDeletions {
+    param(
+        [Parameter(Mandatory)][string]$From,
+        [Parameter(Mandatory)][string]$To,
+        [Parameter(Mandatory)][string]$GuestDest
+    )
+    if (-not [IO.Directory]::Exists($To)) {
+        Write-L '[乾跑] 目的資料夾還不存在,鏡像不會刪除任何檔案'
+        return $true
+    }
+    $log = Join-Path $env:TEMP ('vm_filesync_mirror_{0}.log' -f [guid]::NewGuid().ToString('N'))
+    & robocopy.exe ($From -replace '\\$', '\\') $To /L /MIR /XC /XN /XO /XL /XJ /R:1 /W:2 /NJH /NJS /NC /NS /NP /FP "/UNILOG:$log" | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ge 8) {
+        Write-L "[乾跑] 列不出鏡像會刪除的檔案(robocopy code=$code),詳見 $log" 'ERR'
+        return $false
+    }
+    $base = $To.TrimEnd('\') + '\'
+    $list = @(Get-Content -LiteralPath $log -Encoding Unicode | ForEach-Object { $_.Trim() } |
+        Where-Object { $_.StartsWith($base, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt $base.Length } |
+        ForEach-Object { Join-Path $GuestDest $_.Substring($base.Length) })
+    Write-L "[乾跑] 鏡像會刪除 VM 內 $($list.Count) 個項目" 'WARN'
+    foreach ($x in @($list | Select-Object -First 100)) { Write-L "  會刪除:$x" }
+    if ($list.Count -gt 100) { Write-L "  ...其餘 $($list.Count - 100) 個見 $log" }
+    else { Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue }
+    return $true
+}
+
+# 找出會把寫入導到別處的連結(junction / 符號連結)。
+# VHDX 掛在主機上時,連結目標會由「主機」解析,寫入或鏡像會動到主機自己的檔案。
+# 目的路徑本身一律檢查;目的資料夾裡面的連結,只有鏡像、或來源有同名項目時才會碰到。
+function Find-DestLink {
+    param(
+        [Parameter(Mandatory)][string]$Drive,
+        [Parameter(Mandatory)][string]$Rel,
+        [Parameter(Mandatory)][string]$SourcePath,
+        [switch]$UseMirror
+    )
+    $link = [IO.FileAttributes]::ReparsePoint
+    $cur = $Drive
+    foreach ($seg in $Rel.Split('\')) {
+        $cur = "$cur\$seg"
+        if (-not ([IO.Directory]::Exists($cur) -or [IO.File]::Exists($cur))) {
+            # 目標不存在的連結,Exists 也會是 False,用父層列舉再確認一次
+            $parent = New-Object IO.DirectoryInfo ($cur.Substring(0, $cur.LastIndexOf('\')) + '\')
+            $same = @($parent.EnumerateFileSystemInfos() | Where-Object { $_.Name -eq $seg })
+            if ($same.Count -gt 0 -and ($same[0].Attributes -band $link)) { return $cur }
+            return $null
+        }
+        if ([IO.File]::GetAttributes($cur) -band $link) { return $cur }
+    }
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($cur)
+    while ($stack.Count -gt 0) {
+        $dir = New-Object IO.DirectoryInfo $stack.Pop()
+        foreach ($e in $dir.EnumerateFileSystemInfos()) {
+            $src = $SourcePath.TrimEnd('\') + $e.FullName.Substring($cur.Length)
+            if (-not ($UseMirror -or [IO.Directory]::Exists($src) -or [IO.File]::Exists($src))) { continue }
+            if ($e.Attributes -band $link) {
+                return $e.FullName
+            } elseif ($e -is [IO.DirectoryInfo]) {
+                $stack.Push($e.FullName)
+            }
+        }
+    }
+    return $null
 }
 
 # =============================================================================
@@ -994,9 +1130,24 @@ function Copy-ToOfflineVm {
         Write-L "關機路線只能寫進 VM 的 C: 磁碟(目前指定 $GuestDest)。若目的在其他磁碟,請改用開機路線。" 'ERR'
         return $false
     }
-    $rel = $GuestDest.Substring(2).TrimStart('\')
+    if ($GuestDest -match '[*?"<>|]') {
+        Write-L "目的路徑含有不合法字元:$GuestDest" 'ERR'
+        return $false
+    }
+    # 先整理成標準寫法(C:\. 、C:\x\.. 、結尾的 \),再擋磁碟根目錄
+    $rel = [IO.Path]::GetFullPath($GuestDest).Substring(2).Trim('\')
+    if (-not $rel) {
+        Write-L "目的不能是磁碟根目錄($GuestDest),請指定資料夾,例如 C:\VMShare。" 'ERR'
+        return $false
+    }
+    $GuestDest = 'C:\' + $rel
 
-    if ($WhatIfOnly) {
+    if ($UseMirror -and -not (Get-ChildItem -LiteralPath $SourcePath -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Write-L "來源沒有任何檔案($SourcePath),鏡像會把 VM 內的目的資料夾清空,已擋下。" 'ERR'
+        return $false
+    }
+
+    if ($WhatIfOnly -and -not $UseMirror) {
         Write-L "[乾跑] 會掛載 $($Info.DiskPath),把 $SourcePath 複製到 VM 的 $GuestDest" 'INFO'
         if ($WantExclusion) { Write-L "[乾跑] 會在 VM 內加 Defender 排除:$GuestDest" 'INFO' }
         return $true
@@ -1005,29 +1156,44 @@ function Copy-ToOfflineVm {
     $drive   = $null
     $success = $false
     try {
-        $drive    = Mount-VmSystemDisk -VhdPath $Info.DiskPath
-        $hostDest = Join-Path $drive $rel
+        # 鏡像乾跑要看 VM 內現有的檔案才列得出會刪什麼,用唯讀掛載
+        $drive    = Mount-VmSystemDisk -VhdPath $Info.DiskPath -ReadOnly:$WhatIfOnly
+        $hostDest = "$drive\$rel"
 
-        # 排除一定要在複製之前設好,否則檔案寫入當下就被即時保護吃掉
-        Add-HostExclusion -Path $hostDest
-
-        if ($WantExclusion) {
-            [void](Set-GuestExclusionOffline -SystemDrive $drive -GuestPath $GuestDest)
+        $linkAt = Find-DestLink -Drive $drive -Rel $rel -SourcePath $SourcePath -UseMirror:$UseMirror
+        if ($linkAt) {
+            throw "VM 內的 C:$($linkAt.Substring(2)) 是連結(junction / 符號連結)。掛載後會指到主機自己的磁碟,已擋下。請改用別的目的資料夾,或開機後再同步。"
         }
 
-        if (-not (Test-Path $hostDest)) {
-            New-Item -Path $hostDest -ItemType Directory -Force | Out-Null
-            Write-L "已建立目的資料夾:VM 的 $GuestDest" 'OK'
-        }
+        if ($WhatIfOnly) {
+            Write-L "[乾跑] 會把 $SourcePath 鏡像到 VM 的 $GuestDest"
+            if ($WantExclusion) { Write-L "[乾跑] 會在 VM 內加 Defender 排除:$GuestDest" }
+            $success = Show-MirrorDeletions -From $SourcePath -To $hostDest -GuestDest $GuestDest
+        } else {
+            # 排除一定要在複製之前設好,否則檔案寫入當下就被即時保護吃掉
+            Add-HostExclusion -Path $hostDest
 
-        $success = Invoke-Robocopy -From $SourcePath -To $hostDest -UseMirror:$UseMirror -Tag ("vm{0}" -f $Info.Name)
+            if ($WantExclusion) {
+                [void](Set-GuestExclusionOffline -SystemDrive $drive -GuestPath $GuestDest)
+            }
+
+            if (-not (Test-Path $hostDest)) {
+                New-Item -Path $hostDest -ItemType Directory -Force | Out-Null
+                Write-L "已建立目的資料夾:VM 的 $GuestDest" 'OK'
+            }
+
+            $success = Invoke-Robocopy -From $SourcePath -To $hostDest -UseMirror:$UseMirror -Tag ("vm{0}" -f $Info.Name)
+        }
 
     } catch {
         Write-L "離線複製失敗:$($_.Exception.Message)" 'ERR'
         $success = $false
     } finally {
         Remove-AddedHostExclusions
-        if ($drive) { [void](Dismount-VmSystemDisk -VhdPath $Info.DiskPath) }
+        if ($drive -and -not (Dismount-VmSystemDisk -VhdPath $Info.DiskPath)) {
+            Write-L 'VHDX 還掛在主機上,卸載之前請不要開這台 VM。' 'ERR'
+            $success = $false
+        }
     }
     return $success
 }
@@ -1049,7 +1215,7 @@ function Copy-ToRunningVmViaVMFile {
         [switch]$WantExclusion
     )
 
-    if (-not (Enable-GuestServiceInterface -Name $Info.Name)) {
+    if (-not (Enable-GuestServiceInterface -VM $Info.VM)) {
         Write-L '客體服務介面啟用失敗,Copy-VMFile 無法使用。' 'ERR'
         return $false
     }
@@ -1083,7 +1249,7 @@ function Copy-ToRunningVmViaVMFile {
         $rel = $f.FullName.Substring($root.Length).TrimStart('\')
         $dst = Join-Path $GuestDest $rel
         try {
-            Copy-VMFile -Name $Info.Name -SourcePath $f.FullName -DestinationPath $dst `
+            Copy-VMFile -VM $Info.VM -SourcePath $f.FullName -DestinationPath $dst `
                         -CreateFullPath -FileSource Host -Force -ErrorAction Stop
             $ok++
             if ($i % 10 -eq 0 -or $i -eq $files.Count) {
@@ -1141,7 +1307,7 @@ function Copy-ToRunningVm {
     $success = $false
     try {
         Write-L "以 PowerShell Direct 連線「$($Info.Name)」..." 'STEP'
-        $sess = New-PSSession -VMName $Info.Name -Credential $Cred -ErrorAction Stop
+        $sess = New-PSSession -VMId $Info.VM.Id -Credential $Cred -ErrorAction Stop
         Write-L '連線成功' 'OK'
 
         if ($WantExclusion) {
@@ -1173,9 +1339,10 @@ function Copy-ToRunningVm {
 #  客體服務介面(Copy-VMFile 備援路線需要,本機 6 台目前全部關閉)
 # =============================================================================
 function Enable-GuestServiceInterface {
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)]$VM)
+    $Name = $VM.Name
     try {
-        $svc = Get-VMIntegrationService -VMName $Name -ErrorAction Stop |
+        $svc = Get-VMIntegrationService -VM $VM -ErrorAction Stop |
                Where-Object { $_.Id -match $script:GSI_GUID }
         if (-not $svc) { Write-L "「$Name」找不到客體服務介面項目" 'WARN'; return $false }
         if ($svc.Enabled) { Write-L "「$Name」的客體服務介面已啟用" 'OK'; return $true }
@@ -1214,6 +1381,12 @@ function Invoke-VmFileSync {
             $results += [PSCustomObject]@{ VM = $t; Route = $info.Route; Result = '擋下'; Detail = $info.BlockReason }
             continue
         }
+        if ($UseMirror -and $info.Route -eq 'online') {
+            $why = '鏡像模式只支援關機中的 VM(執行中的兩條路線都只會複製,不會刪除多餘檔案)。請先關機,或取消鏡像。'
+            Write-L $why 'ERR'
+            $results += [PSCustomObject]@{ VM = $t; Route = $info.Route; Result = '擋下'; Detail = $why }
+            continue
+        }
         $routeTxt = '關機掛載'
         if ($info.Route -eq 'online') {
             if ($Cred) { $routeTxt = 'PowerShell Direct' } else { $routeTxt = 'Copy-VMFile(免帳密)' }
@@ -1231,7 +1404,7 @@ function Invoke-VmFileSync {
 
         $resTxt = '失敗'
         if ($ok) { $resTxt = '成功' }
-        if ($WhatIfOnly) { $resTxt = '乾跑' }
+        if ($WhatIfOnly -and $ok) { $resTxt = '乾跑' }
         $results += [PSCustomObject]@{ VM = $t; Route = $info.Route; Result = $resTxt; Detail = '' }
     }
     return $results
@@ -1256,8 +1429,9 @@ if ($MyInvocation.InvocationName -ne '.') {
     # 盤點模式:只列出各 VM 現況與可否同步
     if ($ListOnly) {
         $all = @(Get-VM | Sort-Object Name)
+        $parentUse = Get-ParentVhdUse
         foreach ($vm in $all) {
-            $i = Get-VmSyncInfo -Name $vm.Name
+            $i = Get-VmSyncInfo -Name $vm.Name -ParentUse $parentUse
             $mark = '可同步'
             if (-not $i.Safe) { $mark = '擋下' }
             Write-Host ''

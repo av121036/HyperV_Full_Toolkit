@@ -243,7 +243,9 @@ try {
     } else {
         for ($i = 0; $i -lt [D3DSmoke]::Adapters.Length; $i++) {
             $d = [D3DSmoke]::Descs[$i]
-            $soft = ($d.Flags -band 2) -ne 0
+            # 顯示驅動沒起來時,主要介面卡會退回 Microsoft Basic Render Driver (VEN_1414 DEV_008C),
+            # 而且不帶 SOFTWARE 旗標,要另外認出來,不然會被當成硬體卡而誤判正常
+            $soft = (($d.Flags -band 2) -ne 0) -or ($d.VendorId -eq 0x1414 -and $d.DeviceId -eq 0x8C)
             $vram = [math]::Round($d.DedicatedVideoMemory.ToUInt64() / 1MB)
             $tag = if ($soft) { '軟體(WARP)' } else { '硬體' }
             $luid = '{0:X8}:{1:X8}' -f $d.LuidHigh, $d.LuidLow

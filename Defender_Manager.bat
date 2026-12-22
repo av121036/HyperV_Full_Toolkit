@@ -44,6 +44,7 @@ echo  [6] 查看 Defender 完整狀態
 echo  [7] 開啟 Windows 安全性 (手動關閉防竄改保護)
 echo  [0] 離開
 echo ============================================
+set "choice="
 set /p choice=請選擇功能 [0-7]: 
 
 if "%choice%"=="1" goto DISABLE_RTP
@@ -102,6 +103,7 @@ echo.
 echo 請輸入完整資料夾路徑 (例如: C:\MyFolder)
 echo 直接按 Enter 可開啟資料夾選擇視窗
 echo.
+set "folder="
 set /p folder=路徑: 
 
 if "%folder%"=="" (
@@ -145,6 +147,7 @@ echo.
 echo 目前排除清單：
 powershell -Command "(Get-MpPreference).ExclusionPath"
 echo.
+set "folder="
 set /p folder=請輸入要移除的完整路徑: 
 
 if "%folder%"=="" (
@@ -153,9 +156,17 @@ if "%folder%"=="" (
     goto MENU
 )
 
+:: 先確認路徑真的在清單裡，打錯字不能當成移除成功
+powershell -Command "if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains '%folder%') { exit 0 } else { exit 1 }"
+if %errorLevel% neq 0 (
+    echo [失敗] 排除清單裡沒有這個路徑，沒有移除任何項目。請照上面清單完整輸入
+    pause
+    goto MENU
+)
+
 powershell -Command "Remove-MpPreference -ExclusionPath '%folder%'" 2>nul
 
-powershell -Command "if ((Get-MpPreference).ExclusionPath -notcontains '%folder%') { exit 0 } else { exit 1 }"
+powershell -Command "if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -notcontains '%folder%') { exit 0 } else { exit 1 }"
 if %errorLevel% equ 0 (
     echo [成功] 已移除排除資料夾
 ) else (

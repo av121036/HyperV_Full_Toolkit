@@ -257,12 +257,33 @@ while ($true) {
     }
 
     # 抓所有「已被現有 VM 使用」的 VHDX 路徑,標註用
+    # 有檢查點或差異磁碟時,底下每一層父碟也算使用中 (改到父碟會讓整條鏈損壞)
     $usedPaths = @()
-    try {
-        $usedPaths = Get-VM -ErrorAction SilentlyContinue |
-                     Get-VMHardDiskDrive -ErrorAction SilentlyContinue |
-                     Select-Object -ExpandProperty Path
-    } catch {}
+    $allVMs = @()
+    try { $allVMs = @(Get-VM -ErrorAction Stop) } catch { W-Warn "讀不到 VM 清單,下面的 [ 可用 ] 不可靠: $($_.Exception.Message)" }
+    foreach ($vm in $allVMs) {
+        $drives = @()
+        try {
+            $drives += @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
+            foreach ($s in @(Get-VMSnapshot -VM $vm -ErrorAction Stop)) {
+                $drives += @(Get-VMHardDiskDrive -VMSnapshot $s -ErrorAction Stop)
+            }
+        } catch {
+            W-Warn "讀不到 VM「$($vm.Name)」的磁碟清單,它用到的 VHDX 可能被標成 [ 可用 ]: $($_.Exception.Message)"
+        }
+        foreach ($d in $drives) {
+            $p = $d.Path
+            if (-not $p -or $null -ne $d.DiskNumber) { continue }   # 空的或直通實體磁碟
+            try {
+                while ($p) {
+                    $usedPaths += $p
+                    $p = (Get-VHD -Path $p -ErrorAction Stop).ParentPath
+                }
+            } catch {
+                W-Warn "讀不到 VM「$($vm.Name)」的磁碟鏈 ($p),它的父碟可能被標成 [ 可用 ]: $($_.Exception.Message)"
+            }
+        }
+    }
 
     Write-Host ''
     Write-Host ' 編號  狀態     大小      檔案路徑' -ForegroundColor White
@@ -312,7 +333,7 @@ while ($true) {
 
     # 在使用中的話再次確認
     if ($usedPaths -contains $vhdx.FullName) {
-        W-Warn '這顆 VHDX 已被其他 VM 使用,若繼續會建立第二個 VM 共用同一顆磁碟 (可能造成資料毀損)'
+        W-Warn '這顆 VHDX 已被其他 VM 使用 (直接掛載,或是它檢查點/差異磁碟的父碟),若繼續會建立第二個 VM 共用同一顆磁碟 (可能造成資料毀損)'
         $go = Read-WithDefault '仍要繼續?(Y/N)' 'N' $PROMPT_TIMEOUT_SEC
         if ($go -notmatch '^[Yy]') { continue }
     }
@@ -332,11 +353,11 @@ while ($true) {
         continue
     }
 
-    if (Get-VM -Name $vmName -ErrorAction SilentlyContinue) {
+    if (Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $vmName }) {
         W-Warn "已經有同名 VM: $vmName"
         $vmName = Read-Plain '請改個新名稱:'
         if ([string]::IsNullOrWhiteSpace($vmName)) { W-Err '名稱不能空白,跳過'; continue }
-        if (Get-VM -Name $vmName -ErrorAction SilentlyContinue) { W-Err '還是衝突,跳過'; continue }
+        if (Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $vmName }) { W-Err '還是衝突,跳過'; continue }
     }
 
     # ---------- 記憶體 ----------
@@ -404,7 +425,7 @@ while ($true) {
         $createdOK = $false
         $lastErr = $null
         try {
-            $null = New-VM @newVMArgs
+            $newVM = New-VM @newVMArgs
             $createdOK = $true
             W-OK 'New-VM 完成'
         } catch {
@@ -418,7 +439,7 @@ while ($true) {
                 W-Warn "嘗試退回 Hyper-V 預設位置重試: $hyperVDefaultVMPath"
                 $newVMArgs.Path = $hyperVDefaultVMPath
                 try {
-                    $null = New-VM @newVMArgs
+                    $newVM = New-VM @newVMArgs
                     $createdOK = $true
                     W-OK '改用預設路徑後 New-VM 完成'
                 } catch {
@@ -430,15 +451,15 @@ while ($true) {
 
         if ($createdOK) {
             try {
-                Set-VMProcessor -VMName $vmName -Count $cpuCount -ErrorAction Stop
+                Set-VMProcessor -VM $newVM -Count $cpuCount -ErrorAction Stop
                 W-OK "vCPU 設成 $cpuCount"
 
-                Set-VMMemory -VMName $vmName -DynamicMemoryEnabled $DEFAULT_DYNAMIC_MEM -ErrorAction Stop
+                Set-VMMemory -VM $newVM -DynamicMemoryEnabled $DEFAULT_DYNAMIC_MEM -ErrorAction Stop
                 W-OK ("動態記憶體 = {0}" -f $DEFAULT_DYNAMIC_MEM)
 
                 if ($DEFAULT_DISABLE_CHECKPOINT) {
                     try {
-                        Set-VM -Name $vmName -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
+                        Set-VM -VM $newVM -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
                         W-OK '檢查點已關閉 (AutomaticCheckpoints=False, CheckpointType=Disabled)'
                     } catch {
                         W-Warn ("檢查點關閉失敗 (建立後可手動到 Hyper-V 管理員調整): $($_.Exception.Message)")
@@ -447,9 +468,9 @@ while ($true) {
 
                 if ($DEFAULT_GENERATION -eq 2) {
                     try {
-                        $hdd = Get-VMHardDiskDrive -VMName $vmName | Select-Object -First 1
+                        $hdd = Get-VMHardDiskDrive -VM $newVM | Select-Object -First 1
                         if ($hdd) {
-                            Set-VMFirmware -VMName $vmName -FirstBootDevice $hdd -ErrorAction Stop
+                            Set-VMFirmware -VM $newVM -FirstBootDevice $hdd -ErrorAction Stop
                             W-OK 'Gen2 開機順序設為硬碟優先'
                         }
                     } catch {
@@ -465,10 +486,10 @@ while ($true) {
             }
         } else {
             # 嘗試把已建到一半的同名 VM 移掉,避免下次衝突 (不會碰到 VHDX)
-            $partial = Get-VM -Name $vmName -ErrorAction SilentlyContinue
+            $partial = Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $vmName }
             if ($partial) {
                 W-Info '嘗試移除半成品 VM (不會碰到 VHDX)'
-                try { Remove-VM -Name $vmName -Force -ErrorAction Stop; W-OK '半成品已清除' } catch { W-Warn "清除失敗: $($_.Exception.Message)" }
+                try { Remove-VM -VM $partial -Force -ErrorAction Stop; W-OK '半成品已清除' } catch { W-Warn "清除失敗: $($_.Exception.Message)" }
             }
         }
     }

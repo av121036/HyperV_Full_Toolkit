@@ -187,6 +187,64 @@ function Test-AsciiOnly {
     return $true
 }
 
+function Test-CredText {
+    # 這些字元在 cmd / rasdial 會被改掉或切斷,一律擋下,不做跳脫
+    param([string]$Text)
+    return ($Text -notmatch '[\s"%&|<>^]' -and $Text -ne '*' -and -not $Text.StartsWith('/'))
+}
+$script:CredHint = '帳號或密碼含有不支援的字元(空白 " % & | < > ^,或以 / 開頭、只有 *)。請向 ISP 改密碼,或改用「用連線內建帳密」'
+
+# =========================================================
+#  C:\pppoe 只准 SYSTEM / Administrators 使用(dial.bat 是以 SYSTEM 執行的)
+# =========================================================
+$script:TrustedSids = @('S-1-5-18', 'S-1-5-32-544')
+
+function Test-AclTrusted {
+    # 擁有者與所有權限都只屬於 TrustedSids,而且不是連結
+    param([string]$Path)
+    $it = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+    $acl = $it.GetAccessControl('Access, Owner')
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    if ($script:TrustedSids -notcontains $acl.GetOwner($sidType).Value) { return $false }
+    $rules = @($acl.GetAccessRules($true, $true, $sidType))
+    if ($rules.Count -eq 0) { return $false }
+    foreach ($r in $rules) { if ($script:TrustedSids -notcontains $r.IdentityReference.Value) { return $false } }
+    return $true
+}
+
+function Test-WorkDirLocked {
+    $it = Get-Item -LiteralPath $script:WorkDir -Force -ErrorAction Stop
+    if (-not $it.PSIsContainer -or -not (Test-AclTrusted $script:WorkDir)) { return $false }
+    if (-not $it.GetAccessControl('Access').AreAccessRulesProtected) { return $false }
+    foreach ($c in (Get-ChildItem -LiteralPath $script:WorkDir -Force -ErrorAction Stop)) {
+        if (-not (Test-AclTrusted $c.FullName)) { return $false }
+    }
+    return $true
+}
+
+function Initialize-WorkDir {
+    # 已存在但別人動得了 -> 整個改名保留,另建新的;失敗就丟例外,呼叫端不會建排程
+    $lines = @()
+    if (Test-Path -LiteralPath $script:WorkDir) {
+        if (Test-WorkDirLocked) { return @('目錄 ' + $script:WorkDir + ' 已是只有 SYSTEM / Administrators 可用') }
+        $old = $script:WorkDir + '_old_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
+        Rename-Item -LiteralPath $script:WorkDir -NewName (Split-Path $old -Leaf) -Force -ErrorAction Stop
+        $lines += ('⚠ 原本的 ' + $script:WorkDir + ' 其他使用者也能修改,已改名為 ' + $old + '(確認不需要後可自行刪除)')
+    }
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($s in $script:TrustedSids) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($s)
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        $sec.SetOwner($sid)
+    }
+    [void][System.IO.Directory]::CreateDirectory($script:WorkDir, $sec)
+    if (-not (Test-WorkDirLocked)) { throw ('無法把 ' + $script:WorkDir + ' 鎖成只有 SYSTEM / Administrators 可用') }
+    $lines += ('✓ 建立目錄 ' + $script:WorkDir + '(只有 SYSTEM / Administrators 可用)')
+    return $lines
+}
+
 # =========================================================
 #  電話簿 / 撥號狀態
 # =========================================================
@@ -318,21 +376,16 @@ function Install-AutoDial {
 
     $res = [PSCustomObject]@{ Ok = $false; Lines = @() }
 
-    if (-not (Test-Path -LiteralPath $script:WorkDir)) {
-        New-Item -ItemType Directory -Path $script:WorkDir -Force -ErrorAction Stop | Out-Null
-        $res.Lines += ('建立目錄 ' + $script:WorkDir)
-    }
+    # 一定要先鎖好目錄才能寫 dial.bat,任何模式都一樣
+    $res.Lines += @(Initialize-WorkDir)
 
     $content = New-DialBatContent -Entry $Entry -Pbk $Pbk -User $User -Pass $Pass
     [System.IO.File]::WriteAllText($script:DialBat, $content, [System.Text.Encoding]::ASCII)
+    $fs = New-Object System.Security.AccessControl.FileSecurity
+    $fs.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($script:TrustedSids[-1])))
+    [System.IO.File]::SetAccessControl($script:DialBat, $fs)
+    if (-not (Test-AclTrusted $script:DialBat)) { throw ('無法確認 ' + $script:DialBat + ' 的權限') }
     $res.Lines += ('寫出 ' + $script:DialBat + '(純 ASCII)')
-
-    if ($User) {
-        # 密碼是明碼,把目錄權限收到只有 SYSTEM + Administrators(用 SID 避開語系差異)
-        $ic = Invoke-Native 'icacls.exe' ('"' + $script:WorkDir + '" /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F"')
-        if ($ic.Code -eq 0) { $res.Lines += '已把 C:\pppoe 權限鎖成只有 SYSTEM / Administrators 可讀' }
-        else { $res.Lines += ('⚠ icacls 設定權限失敗(exit=' + $ic.Code + '),dial.bat 內的密碼目前是一般權限') }
-    }
 
     $d = '{0:0000}:{1:00}' -f [int]([math]::Floor($DelaySec / 60)), [int]($DelaySec % 60)
     $a1 = '/Create /TN "' + $script:TaskBoot + '" /TR "' + $script:DialBat + '" /SC ONSTART /DELAY ' + $d + ' /RU SYSTEM /RL HIGHEST /F'
@@ -761,6 +814,7 @@ function Invoke-Dial {
     $arg = '"' + $e.Name + '"'
     if ($UseTypedCred) {
         if (-not $txtUser.Text) { Add-LogErr '請先填帳號'; return }
+        if (-not (Test-CredText $txtUser.Text) -or -not (Test-CredText $txtPass.Text)) { Add-LogErr $script:CredHint; return }
         $arg += ' ' + $txtUser.Text + ' ' + $txtPass.Text
     }
     $arg += ' /PHONEBOOK:"' + $e.Pbk + '"'
@@ -836,6 +890,7 @@ $btnInstall.Add_Click({
             Add-LogErr '帳號或密碼含非英數字元,不能寫進 .bat;請改用「不寫帳密」模式'
             return
         }
+        if (-not (Test-CredText $txtUser.Text) -or -not (Test-CredText $txtPass.Text)) { Add-LogErr $script:CredHint; return }
         $ans = [System.Windows.Forms.MessageBox]::Show(
             "密碼會以明碼寫進 C:\pppoe\dial.bat。`r`n工具會把該目錄權限收到只有 SYSTEM / Administrators 可讀。`r`n`r`n確定要繼續嗎?",
             '確認', 'YesNo', 'Warning')
@@ -857,7 +912,10 @@ $btnInstall.Add_Click({
             Add-LogOk '安裝完成。建議接著按「以 SYSTEM 立即試跑一次」驗證 SYSTEM 讀得到電話簿。'
         }
     } catch {
-        Add-LogErr ('安裝失敗: ' + $_.Exception.Message)
+        Add-LogErr ('安裝失敗,沒有建立新排程: ' + $_.Exception.Message)
+        if ((Test-TaskExists $script:TaskBoot) -or (Test-TaskExists $script:TaskWatch)) {
+            Add-LogErr '之前安裝的排程還在,會繼續以 SYSTEM 執行 dial.bat;請先按「移除自動撥號」'
+        }
     }
     Update-Status
 })
