@@ -8,6 +8,7 @@ REM ============================================================
 title Host Master v1.7 - GPU Passthrough + Driver Copy (Multi-VM)
 
 net session >nul 2>&1
+if %errorlevel% neq 0 fltmc >nul 2>&1
 if %errorlevel% neq 0 (
     echo.
     echo [X] Administrator privileges required.
@@ -356,12 +357,14 @@ $nvPGpu = @($hostPGpus | Where-Object { $_.Name -match 'VEN_10DE' }) | Select-Ob
 $addCmd = Get-Command Add-VMGpuPartitionAdapter -ErrorAction SilentlyContinue
 $canPin = [bool]($addCmd -and $addCmd.Parameters.ContainsKey('InstancePath'))
 $gpuBlocked = $false
+# 可分割 GPU 全部都是 NVIDIA 時,不論拿到哪張都不會拿錯廠牌
+$onlyNv = $hostPGpus.Count -gt 0 -and @($hostPGpus | Where-Object { $_.Name -notmatch 'VEN_10DE' }).Count -eq 0
 $gpuUnsure = $false     # $true = 不能確定 VM 拿到的是 NVIDIA,結尾 exit 1
 if ($hostPGpus.Count -gt 0 -and -not $nvPGpu) {
     W-Err '主機的可分割 GPU 裡沒有 NVIDIA (VEN_10DE);VM 會拿到別張卡 (例如內顯)'
     W-Info '  請確認 NVIDIA 顯示卡已啟用、驅動正常且支援 GPU-PV'
     $gpuBlocked = $true
-} elseif ($hostPGpus.Count -gt 1 -and -not $canPin) {
+} elseif ($hostPGpus.Count -gt 1 -and -not $canPin -and -not $onlyNv) {
     W-Err '主機有多張可分割 GPU,但這版 Windows 的 Add-VMGpuPartitionAdapter 沒有 -InstancePath (Win10 主機),無法指定哪一張'
     W-Info '  驅動照樣會搬,但 VM 可能拿到內顯。解法:到主機裝置管理員「停用」內顯 (或 BIOS 關內顯) 後重跑本工具,'
     W-Info '  或在本工具跑完後改跑 2_ 開頭的綁定工具'
@@ -420,6 +423,7 @@ if ($vm.State -ne 'Off') {
             W-Err ('關機失敗: ' + $_.Exception.Message)
             exit 1
         }
+        for ($n = 0; $n -lt 15 -and (Get-VM -Id $vm.Id).State -ne 'Off'; $n++) { Start-Sleep -Seconds 2 }   # 狀態可能晚一點才變成 Off
         $stateNow = (Get-VM -Id $vm.Id).State
         if ($stateNow -ne 'Off') {
             W-Err ('VM 沒有關機成功,目前狀態: ' + $stateNow + '。請手動正常關機後再重跑')
@@ -451,6 +455,7 @@ if ($cps.Count -gt 0) {
 if (@(Get-VMCheckpoint -VM $vm -ErrorAction SilentlyContinue).Count -eq 0) {
     if (-not (Wait-VMDiskMerge $vm)) {
         W-Err ('等了 ' + $MERGE_TIMEOUT_MIN + ' 分鐘,磁碟仍是 .avhdx。請到 Hyper-V 管理員確認合併完成後再重跑')
+        W-Info '若 VM 沒有檢查點、這顆磁碟本來就是 .avhdx,請先在 Hyper-V 管理員手動合併'
         exit 1
     }
     if ($cps.Count -gt 0) { W-OK '檢查點清理完成' }
@@ -543,8 +548,8 @@ try {
     }
     W-OK 'GPU 分區介面卡已加入'
     if ($addedPath) { W-Info ('介面卡 InstancePath: ' + $addedPath) }
-    elseif ($hostPGpus.Count -ne 1) {
-        # 主機只有一張可分割 GPU 且是 NVIDIA 時不會拿錯卡,讀不到路徑不影響;其他情況都不能當作成功
+    elseif (-not $onlyNv) {
+        # 主機可分割的 GPU 都是 NVIDIA 時不會拿錯卡,讀不到路徑不影響;其他情況都不能當作成功
         $gpuUnsure = $true
         W-Err '讀不到介面卡的 InstancePath,無法確認 VM 拿到的是不是 NVIDIA'
     }
@@ -595,57 +600,83 @@ try {
 # =========================================================
 W-Title 'VHDX 掛載 + 驅動複製'
 
-$hdd = Get-VMHardDiskDrive -VM $vm | Select-Object -First 1
-if (-not $hdd) {
+$hdds = @(Get-VMHardDiskDrive -VM $vm | Where-Object { $_.Path })
+if ($hdds.Count -eq 0) {
     W-Err '這個 VM 沒有掛 VHDX,無法複製驅動'
     exit 1
 }
-$vhdPath = $hdd.Path
-W-Info ('VHDX 路徑: ' + $vhdPath)
 
-# 掛載前最後確認:VM 必須是關機狀態,VHDX 也不能已經掛在主機上 (上次中斷留下的)
+# 掛載前最後確認:VM 必須是關機狀態
 $stateNow = (Get-VM -Id $vm.Id).State
 if ($stateNow -ne 'Off') {
     W-Err ('VM 目前狀態是 ' + $stateNow + ',不是關機,不能掛載它的 VHDX')
     exit 1
 }
-$vhdInfo = Get-VHD -Path $vhdPath -ErrorAction SilentlyContinue
-if ($vhdInfo -and $vhdInfo.Attached) {
-    W-Err '這個 VHDX 已經掛載在主機上 (可能是上次執行被中斷)'
-    W-Info '確認沒有程式在用它之後,以系統管理員開 PowerShell 執行下面這行,再重跑本工具:'
-    W-Info ('  Dismount-VHD -Path "' + $vhdPath + '"')
-    exit 1
-}
 
-W-Step '掛載 VHDX'
+$vhdPath = $null
 $driveLetter = $null
 $mountedDisk = $null
 $vmDrive = $null
 $dismountOK = $true
 # 外層 try 一路包到步驟 6:中途出錯、exit 或按 Ctrl+C,都由 finally 卸載 VHDX
 try {
-try {
-    $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
-    Start-Sleep -Seconds 2
-    $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
-    if ($parts.Count -eq 0) {
-        throw '找不到可掛載的分區'
+# 逐顆找含 Windows\System32 的系統碟 (資料碟可能排在前面);不是的就卸載換下一顆
+foreach ($hdd in $hdds) {
+    $vhdPath = $hdd.Path
+    W-Step ('掛載 VHDX: ' + $vhdPath)
+    # VHDX 不能已經掛在主機上 (上次中斷留下的)
+    $vhdInfo = Get-VHD -Path $vhdPath -ErrorAction SilentlyContinue
+    if ($vhdInfo -and $vhdInfo.Attached) {
+        W-Err '這個 VHDX 已經掛載在主機上 (可能是上次執行被中斷)'
+        W-Info '確認沒有程式在用它之後,以系統管理員開 PowerShell 執行下面這行,再重跑本工具:'
+        W-Info ('  Dismount-VHD -Path "' + $vhdPath + '"')
+        exit 1
     }
-    $sysPart = $parts[0]
-    if (-not $sysPart.DriveLetter) {
-        Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
-        Start-Sleep -Seconds 1
-        $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+    try {
+        $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
+    } catch {
+        W-Err ('掛載失敗: ' + $_.Exception.Message)
+        # 掛不起來的可能就是系統碟:馬上停,不要去寫別顆剛好也有 Windows 的磁碟 (實體磁碟的路徑不是 .vhdx,照舊跳過)
+        if ($vhdPath -match '\.a?vhdx?$') {
+            W-Err '無法確定這顆是不是系統碟,先停止。請關掉佔用它的程式 (備份、防毒等) 後重跑'
+            exit 1
+        }
+        continue
     }
-    $driveLetter = $sysPart.DriveLetter
-    $vmDrive = $driveLetter + ':'
-    W-OK ('VHDX 已掛載到 ' + $vmDrive)
-
-    if (-not (Test-Path (Join-Path $vmDrive 'Windows\System32'))) {
-        throw ('找不到 ' + $vmDrive + '\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
+    try {
+        Start-Sleep -Seconds 2
+        $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
+        if ($parts.Count -eq 0) {
+            throw '找不到可掛載的分區'
+        }
+        # 從大到小逐個分割區找 Windows\System32 (資料分割區可能比系統分割區大)
+        $sysPart = $null
+        foreach ($part in $parts) {
+            if (-not $part.DriveLetter) {
+                Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber -AssignDriveLetter
+                Start-Sleep -Seconds 1
+                $part = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber
+            }
+            if ($part.DriveLetter -and (Test-Path ($part.DriveLetter + ':\Windows\System32'))) { $sysPart = $part; break }
+        }
+        if (-not $sysPart) { throw '找不到 Windows\System32,這個 VHDX 可能不是 Windows 系統碟' }
+        $driveLetter = $sysPart.DriveLetter
+        $vmDrive = $driveLetter + ':'
+        W-OK ('VHDX 已掛載到 ' + $vmDrive)
+        break
+    } catch {
+        W-Warn ('不使用這顆磁碟: ' + $_.Exception.Message)
     }
-} catch {
-    W-Err ('掛載失敗: ' + $_.Exception.Message)
+    try {
+        Dismount-VHD -Path $vhdPath -ErrorAction Stop
+        $mountedDisk = $null
+    } catch {
+        W-Err ('卸載失敗: ' + $_.Exception.Message)
+        exit 1
+    }
+}
+if (-not $vmDrive) {
+    W-Err '這個 VM 的磁碟都找不到 Windows 系統碟,無法複製驅動'
     exit 1
 }
 
@@ -670,7 +701,8 @@ foreach ($folder in $nvRepo) {
     W-Step ('複製 DriverStore: ' + $folder.Name)
     try {
         if (Test-Path $destFolder) {
-            Remove-Item $destFolder -Recurse -Force -ErrorAction SilentlyContinue
+            # 刪不乾淨就算失敗:資料夾還在時 Copy-Item 會複製成多一層的子資料夾
+            Remove-Item $destFolder -Recurse -Force -ErrorAction Stop
         }
         Copy-Item -Path $folder.FullName -Destination $destFolder -Recurse -Force -ErrorAction Stop
         $hdsOK++

@@ -7,6 +7,7 @@ REM ============================================================
 title Host Camo v1.2 - Hyper-V VM Camouflage (Batch)
 
 net session >nul 2>&1
+if %errorlevel% neq 0 fltmc >nul 2>&1
 if %errorlevel% neq 0 (
     echo.
     echo [X] Administrator privileges required.
@@ -238,6 +239,7 @@ foreach ($vm in $selectedVms) {
         MAC         = ''
         BiosGuid    = ''
         BaseSerial  = ''
+        OrigState   = [string]$vm.State
         WasRunning  = ($vm.State -eq 'Running')
         Restarted   = $false
         Status      = 'OK'
@@ -257,11 +259,24 @@ foreach ($vm in $selectedVms) {
     $rec.MAC = $macFormatted
     W-Info ('預計 MAC : ' + $macFormatted)
 
+    # --- 已儲存 / 暫停等狀態不能改設定,跳過 ---
+    if ($vm.State -ne 'Off' -and $vm.State -ne 'Running') {
+        W-Err ('VM 目前是 ' + $vm.State + ' 狀態,不能改設定。請先啟動 VM,在 VM 內正常關機後再跑一次 (本工具不會捨棄已儲存的狀態)')
+        $rec.MAC    = ''
+        $rec.Status = 'FAIL'
+        $rec.Note   = '狀態是 ' + $rec.OrigState + ',跳過此 VM,未做任何變更'
+        $results += [pscustomobject]$rec
+        continue
+    }
+
     # --- 運作中 -> 自動關機 ---
     if ($vm.State -eq 'Running') {
         W-Step '關機中...'
         try {
-            Stop-VM -Name $vm.Name -Force -ErrorAction Stop
+            Stop-VM -VM $vm -Force -ErrorAction Stop
+            for ($n = 0; $n -lt 15 -and (Get-VM -Id $vm.Id).State -ne 'Off'; $n++) { Start-Sleep -Seconds 2 }   # 狀態可能晚一點才變成 Off
+            $stateNow = (Get-VM -Id $vm.Id).State
+            if ($stateNow -ne 'Off') { throw ('目前狀態: ' + $stateNow) }
             W-OK '已關機'
         } catch {
             W-Err ('關機失敗:' + $_.Exception.Message)
@@ -277,7 +292,7 @@ foreach ($vm in $selectedVms) {
     try {
         # 多張網卡時每張 MAC 必須不同,第二張起重新產生尾段
         $usedMacs = @()
-        foreach ($nic in @(Get-VMNetworkAdapter -VMName $vm.Name)) {
+        foreach ($nic in @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop)) {
             $nicMac = $macRaw
             while ($usedMacs -contains $nicMac) {
                 $nicMac = $brand.Raw + (-join (1..6 | ForEach-Object { '{0:X}' -f (Get-Random -Maximum 16) }))
@@ -289,7 +304,12 @@ foreach ($vm in $selectedVms) {
             $macFormatted = @($usedMacs | ForEach-Object { $_ -replace '(.{2})(?!$)', '$1-' }) -join ' / '
             $rec.MAC = $macFormatted
         }
-        W-OK ('MAC 已設為 ' + $macFormatted)
+        if ($usedMacs.Count -eq 0) {
+            $rec.MAC = '(沒有網路卡)'
+            W-Info '這台 VM 沒有網路卡,略過 MAC 設定'
+        } else {
+            W-OK ('MAC 已設為 ' + $macFormatted)
+        }
     } catch {
         W-Err ('MAC 設定失敗:' + $_.Exception.Message)
         $rec.Status = 'PARTIAL'
@@ -303,7 +323,7 @@ foreach ($vm in $selectedVms) {
                               -Class 'Msvm_VirtualSystemManagementService'
         $vmObj = Get-WmiObject -Namespace 'root\virtualization\v2' `
                                -Class 'Msvm_ComputerSystem' `
-                | Where-Object { $_.ElementName -eq $vm.Name }
+                | Where-Object { $_.Name -eq $vm.Id.ToString() }
         $settings = Get-WmiObject -Namespace 'root\virtualization\v2' `
                                   -Class 'Msvm_VirtualSystemSettingData' `
                   | Where-Object { $_.ConfigurationID -eq $vmObj.Name -and $_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized' }
@@ -322,16 +342,25 @@ foreach ($vm in $selectedVms) {
             }
 
             $result = $vsms.ModifySystemSettings($settings.GetText(1))
-            if ($result.ReturnValue -eq 0 -or $result.ReturnValue -eq 4096) {
+            $applied = ($result.ReturnValue -eq 0)
+            $failText = '回傳' + $result.ReturnValue
+            if ($result.ReturnValue -eq 4096) {
+                # 4096 = 已排入背景工作,還不算成功,等它做完 (最多 60 秒,JobState 7 = 完成)
+                $job = [wmi]$result.Job
+                for ($n = 0; $n -lt 120 -and $job.JobState -lt 7; $n++) { Start-Sleep -Milliseconds 500; $job.Get() }
+                $applied = ($job.JobState -eq 7)
+                $failText = '背景工作狀態' + $job.JobState + ' ' + $job.ErrorDescription
+            }
+            if ($applied) {
                 W-OK ('BIOS GUID       : ' + $newBiosGuid)
                 W-OK ('BaseBoard Serial: ' + $newBaseSerial)
                 W-OK ('Chassis  Serial: ' + $newChassisSerial)
                 $rec.BiosGuid   = $newBiosGuid
                 $rec.BaseSerial = $newBaseSerial
             } else {
-                W-Err ('ModifySystemSettings 回傳值:' + $result.ReturnValue)
+                W-Err ('ModifySystemSettings 失敗:' + $failText)
                 $rec.Status = 'PARTIAL'
-                $rec.Note   = ($rec.Note + ' BIOS 修改失敗(回傳' + $result.ReturnValue + ')').Trim()
+                $rec.Note   = ($rec.Note + ' BIOS 修改失敗(' + $failText.Trim() + ')').Trim()
             }
         } else {
             W-Err '讀不到 VirtualSystemSettingData'
@@ -348,11 +377,12 @@ foreach ($vm in $selectedVms) {
     if ($rec.WasRunning) {
         W-Step '原本在運作中,重新啟動...'
         try {
-            Start-VM -Name $vm.Name -ErrorAction Stop
+            Start-VM -VM $vm -ErrorAction Stop
             W-OK '已啟動'
             $rec.Restarted = $true
         } catch {
             W-Err ('啟動失敗:' + $_.Exception.Message)
+            $rec.Status = 'PARTIAL'
             $rec.Note = ($rec.Note + ' 啟動失敗').Trim()
         }
     } else {
@@ -381,7 +411,7 @@ foreach ($r in $results) {
         'FAIL'    { 'Red' }
         default   { 'Gray' }
     }
-    $wasState = if ($r.WasRunning) { 'Running' } else { 'Off' }
+    $wasState = $r.OrigState
     $reBool   = if ($r.Restarted)  { 'Yes' }     else { 'No' }
     Write-Host ($fmt -f $idx, $r.Name, $r.Brand, $r.MAC, $wasState, $reBool, $r.Status) -ForegroundColor $color
     if ($r.Note) {
@@ -390,9 +420,9 @@ foreach ($r in $results) {
 }
 
 # 統計
-$ok      = ($results | Where-Object { $_.Status -eq 'OK' }).Count
-$partial = ($results | Where-Object { $_.Status -eq 'PARTIAL' }).Count
-$fail    = ($results | Where-Object { $_.Status -eq 'FAIL' }).Count
+$ok      = @($results | Where-Object { $_.Status -eq 'OK' }).Count
+$partial = @($results | Where-Object { $_.Status -eq 'PARTIAL' }).Count
+$fail    = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
 
 Write-Host ''
 Write-Host ('  成功 : ' + $ok)      -ForegroundColor Green
@@ -413,3 +443,4 @@ Write-Host ''
 Write-Host ' 下一步:在每台 VM 內各自執行 VM_Camo_v1.4.bat' -ForegroundColor White
 Write-Host '         它會偵測 MAC OUI 自動對齊到對應品牌,Enter 一路按到底' -ForegroundColor White
 Write-Host ''
+if ($partial + $fail -gt 0) { exit 1 }

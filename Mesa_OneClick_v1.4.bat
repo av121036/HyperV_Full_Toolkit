@@ -705,7 +705,7 @@ function Do-DownloadMesa {
     Set-Progress 65
 
     Log "解壓 $($info.Name) -> $new ..."
-    $args = @('x', $archive, "-o$new", '-y')
+    $args = @('x', ('"' + $archive + '"'), "-o$new", '-y')
     # 把 stdout / stderr 都導到檔案,解壓失敗時撈出來印
     # 7zr 的錯誤訊息通常寫到 stdout(不是 stderr),所以兩個都要抓
     $stdoutFile = Join-Path $script:TempDir '7zr_stdout.log'

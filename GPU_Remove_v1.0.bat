@@ -9,6 +9,7 @@ REM ============================================================
 title GPU Remove v1.0 - Remove GPU-PV Passthrough
 
 net session >nul 2>&1
+if %errorlevel% neq 0 fltmc >nul 2>&1
 if %errorlevel% neq 0 (
     echo.
     echo [X] Administrator privileges required.
@@ -30,7 +31,7 @@ if not exist "%PS1%" (
     exit /b 1
 )
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS1%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
 set "RC=%errorlevel%"
 del /f /q "%PS1_DIR%\*.ps1" >nul 2>&1
 rd "%PS1_DIR%" >nul 2>&1
@@ -150,7 +151,7 @@ W-OK ('已選擇: ' + $vmName)
 # =========================================================
 #  2. 確認 VM 已關機 (移除分區與掛 VHDX 都需要)
 # =========================================================
-if ([string]$vm.State -like '*Saved') {
+if ([string]$vm.State -match '^(Fast)?Sav') {
     W-Err 'VM 目前是「已儲存」狀態,無法修改設定。請先啟動 VM,在 VM 內正常關機後再跑一次 (本工具不會捨棄已儲存的狀態)'
     exit 1
 }
@@ -160,6 +161,7 @@ if ($vm.State -ne 'Off') {
     if (Ask-YN '要立即關機嗎?') {
         W-Step ('關閉 ' + $vmName)
         Stop-VM -VM $vm -Force -ErrorAction Stop
+        for ($n = 0; $n -lt 15 -and (Get-VM -Id $vm.Id).State -ne 'Off'; $n++) { Start-Sleep -Seconds 2 }   # 狀態可能晚一點才變成 Off
         $vm = Get-VM -Id $vm.Id
         if ($vm.State -ne 'Off') {
             W-Err ('VM 沒有關機成功 (目前狀態: ' + $vm.State + '),未做任何變更')
@@ -231,22 +233,26 @@ if ($doClean) {
                     $mountedDisk = Mount-VHD -Path $vhdPath -Passthru -ErrorAction Stop
                 } catch {
                     W-Warn ('掛載失敗: ' + $_.Exception.Message)
+                    # 掛不起來的可能就是系統碟:馬上停,不要去刪別顆剛好也有 Windows 的磁碟 (實體磁碟的路徑不是 .vhdx,照舊跳過)
+                    if ($vhdPath -match '\.a?vhdx?$') { throw '有磁碟掛載不起來,無法確定系統碟是哪一顆,沒有刪任何檔案。請關掉佔用它的程式後重跑' }
                     continue
                 }
                 try {
                     Start-Sleep -Seconds 2
                     $parts = @(Get-Partition -DiskNumber $mountedDisk.DiskNumber | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' -or $_.Size -gt 10GB } | Sort-Object Size -Descending)
                     if ($parts.Count -eq 0) { throw '找不到可掛載的分區' }
-                    $sysPart = $parts[0]
-                    if (-not $sysPart.DriveLetter) {
-                        Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
-                        Start-Sleep -Seconds 1
-                        $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+                    # 從大到小逐個分割區找 Windows\System32 (資料分割區可能比系統分割區大)
+                    $sysPart = $null
+                    foreach ($part in $parts) {
+                        if (-not $part.DriveLetter) {
+                            Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber -AssignDriveLetter
+                            Start-Sleep -Seconds 1
+                            $part = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber
+                        }
+                        if ($part.DriveLetter -and (Test-Path ($part.DriveLetter + ':\Windows\System32'))) { $sysPart = $part; break }
                     }
+                    if (-not $sysPart) { throw '找不到 Windows\System32,這個 VHDX 可能不是 Windows 系統碟' }
                     $drive = $sysPart.DriveLetter + ':'
-                    if (-not (Test-Path (Join-Path $drive 'Windows\System32'))) {
-                        throw ('找不到 ' + $drive + '\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
-                    }
                     $vmDrive = $drive
                     W-OK ('VHDX 已掛載到 ' + $vmDrive)
                     break
@@ -317,6 +323,7 @@ if ($doClean) {
             $hdsFailed = 0
             if ($flatFailed -gt 0) {
                 W-Warn '有攤平檔刪不掉,先保留 HostDriverStore 的 nv* 資料夾,重跑時才能辨識'
+                W-Info '若重跑還是同一個檔刪不掉,可在 VM 開機後自行刪除 C:\Windows\System32\HostDriverStore\FileRepository 內的 nv* 資料夾'
             } else {
                 foreach ($pkg in $hdsPkgs) {
                     W-Step ('刪除 HostDriverStore: ' + $pkg.Name)
@@ -336,8 +343,13 @@ if ($doClean) {
             }
             if ($flatFailed -gt 0 -or $hdsFailed -gt 0) { $cleanFailed = $true }
 
+            # 本工具只清 NVIDIA;Host_Master_DriverOnly_v2 也會搬 AMD 驅動,有的話要講清楚沒清
+            if ((Test-Path $hds) -and @(Get-ChildItem $hds -Filter 'amdkmdag.sys' -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0) {
+                W-Warn 'VM 內有 AMD 驅動檔 (HostDriverStore 內有 amdkmdag.sys),本工具只清 NVIDIA,AMD 的沒有清除'
+            }
+
             # 5c. 自我檢查:關鍵檔案應該都不在了
-            W-Step '自我檢查 (以下應全部為「已清除」)'
+            W-Step '自我檢查 NVIDIA 驅動檔 (以下應全部為「已清除」)'
             $checks = @(
                 (Join-Path $vmDrive 'Windows\System32\nvoglv64.dll'),
                 (Join-Path $vmDrive 'Windows\System32\drivers\nvlddmkm.sys'),

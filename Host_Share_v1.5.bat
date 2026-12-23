@@ -149,7 +149,7 @@ Write-Host ('預設路徑: ' + $defaultPath) -ForegroundColor Gray
 $custom = Read-Host '要改路徑嗎?(Enter 用預設)'
 $sharePath = if ([string]::IsNullOrWhiteSpace($custom)) { $defaultPath } else { $custom }
 
-$existed = Test-Path $sharePath
+$existed = Test-Path -LiteralPath $sharePath
 if (-not $existed) {
     W-Step ('建立資料夾 ' + $sharePath)
     New-Item -Path $sharePath -ItemType Directory -Force | Out-Null
@@ -398,8 +398,10 @@ exit /b 1
 "@
 
 $vmBatPath = Join-Path $sharePath 'VM_Share_Connect_v1.5.bat'
-Set-Content -Path $vmBatPath -Value $vmConnectBat -Encoding ASCII
-W-OK ('寫入: ' + $vmBatPath)
+try {
+    Set-Content -LiteralPath $vmBatPath -Value $vmConnectBat -Encoding ASCII -ErrorAction Stop
+    W-OK ('寫入: ' + $vmBatPath)
+} catch { W-Err ('寫入失敗: ' + $_.Exception.Message); $failed += 'VM_Share_Connect_v1.5.bat' }
 
 # =========================================================
 #  7b. 產生 VM 端「緊急更新主機 IP」bat (v1.5 新增)
@@ -449,10 +451,19 @@ if "%NEW_IP%"=="" (
 
 echo.
 echo [1/3] Backup current hosts file...
-copy /Y "%HOSTS_FILE%" "%HOSTS_FILE%.bak" >nul
+if exist "%HOSTS_FILE%.bak" echo       (backup from an earlier run is kept)
+if not exist "%HOSTS_FILE%.bak" copy /Y "%HOSTS_FILE%" "%HOSTS_FILE%.bak" >nul
 
 echo [2/3] Remove old %HOST_NAME% entries...
-findstr /v /i /c:"%HOST_NAME%" "%HOSTS_FILE%" > "%TEMP%\hosts.new"
+REM Only drop lines whose host field is exactly this name (not MYPC2 or pc.xxx)
+if not exist "%HOSTS_FILE%" type nul > "%HOSTS_FILE%"
+del "%TEMP%\hosts.new" >nul 2>&1
+powershell -NoProfile -Command "`$ErrorActionPreference='Stop'; `$e=[Text.Encoding]::GetEncoding(28591); `$n=[regex]::Escape(`$env:HOST_NAME); `$t=`$e.GetString([IO.File]::ReadAllBytes(`$env:HOSTS_FILE)); if(`$t -and -not `$t.EndsWith([string][char]10)){`$t+=[Environment]::NewLine}; `$k=@(`$t -split '\r?\n' | Where-Object { `$_ -notmatch ('^\s*[0-9a-f:.]+\s+([^#]*\s)?'+`$n+'(\s|#|`$)') }); [IO.File]::WriteAllBytes(`$env:TEMP+'\hosts.new',`$e.GetBytes(`$k -join [Environment]::NewLine))"
+if not exist "%TEMP%\hosts.new" (
+    echo [X] Could not read the hosts file. Nothing changed.
+    pause
+    exit /b 1
+)
 copy /Y "%TEMP%\hosts.new" "%HOSTS_FILE%" >nul
 del "%TEMP%\hosts.new" >nul 2>&1
 
@@ -476,8 +487,10 @@ exit /b 0
 "@
 
 $updateIpBatPath = Join-Path $sharePath 'Update_Host_IP_v1.5.bat'
-Set-Content -Path $updateIpBatPath -Value $updateIpBat -Encoding ASCII
-W-OK ('寫入: ' + $updateIpBatPath)
+try {
+    Set-Content -LiteralPath $updateIpBatPath -Value $updateIpBat -Encoding ASCII -ErrorAction Stop
+    W-OK ('寫入: ' + $updateIpBatPath)
+} catch { W-Err ('寫入失敗: ' + $_.Exception.Message); $failed += 'Update_Host_IP_v1.5.bat' }
 
 # =========================================================
 #  8. README
@@ -545,8 +558,10 @@ EnableLinkedConnections 註冊表要開機時才讀取,設完不重開的話:
 最後一行會移除 Everyone 的資料夾權限,原本就有的 Everyone 權限也會一起移除,不需要就不要跑。
 Windows 內建的「檔案及印表機共用」規則不會被移除,其他共享可能還在用。
 "@
-Set-Content -Path (Join-Path $sharePath 'VM_Share_README.txt') -Value $readme -Encoding UTF8
-W-OK '說明文件已寫入'
+try {
+    Set-Content -LiteralPath (Join-Path $sharePath 'VM_Share_README.txt') -Value $readme -Encoding UTF8 -ErrorAction Stop
+    W-OK '說明文件已寫入'
+} catch { W-Err ('說明文件寫入失敗: ' + $_.Exception.Message); $failed += '說明文件' }
 
 # =========================================================
 #  9. 總結

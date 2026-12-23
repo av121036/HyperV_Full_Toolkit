@@ -189,10 +189,13 @@ function Test-AsciiOnly {
 
 function Test-CredText {
     # 這些字元在 cmd / rasdial 會被改掉或切斷,一律擋下,不做跳脫
-    param([string]$Text)
-    return ($Text -notmatch '[\s"%&|<>^]' -and $Text -ne '*' -and -not $Text.StartsWith('/'))
+    # -DialOnly:測試撥號不經過 cmd,只擋會切斷參數的空白和引號
+    param([string]$Text, [switch]$DialOnly)
+    $bad = if ($DialOnly) { '[\s"]' } else { '[\s"%&|<>^]' }
+    return ($Text -notmatch $bad -and $Text -ne '*' -and -not $Text.StartsWith('/'))
 }
 $script:CredHint = '帳號或密碼含有不支援的字元(空白 " % & | < > ^,或以 / 開頭、只有 *)。請向 ISP 改密碼,或改用「用連線內建帳密」'
+$script:DialHint = '帳號或密碼含有空白或 ",或以 / 開頭、只有 *,沒辦法用這個按鈕測試。請改用「用連線內建帳密」'
 
 # =========================================================
 #  C:\pppoe 只准 SYSTEM / Administrators 使用(dial.bat 是以 SYSTEM 執行的)
@@ -230,7 +233,7 @@ function Initialize-WorkDir {
         if (Test-WorkDirLocked) { return @('目錄 ' + $script:WorkDir + ' 已是只有 SYSTEM / Administrators 可用') }
         $old = $script:WorkDir + '_old_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
         Rename-Item -LiteralPath $script:WorkDir -NewName (Split-Path $old -Leaf) -Force -ErrorAction Stop
-        $lines += ('⚠ 原本的 ' + $script:WorkDir + ' 其他使用者也能修改,已改名為 ' + $old + '(確認不需要後可自行刪除)')
+        $lines += ('⚠ 原本的 ' + $script:WorkDir + ' 其他使用者也能修改,已改名為 ' + $old + '。裡面的 dial.bat 可能有明碼密碼,確認不需要後請刪除')
     }
     $sec = New-Object System.Security.AccessControl.DirectorySecurity
     $sec.SetAccessRuleProtection($true, $false)
@@ -356,12 +359,13 @@ function New-DialBatContent {
     $l += 'rem its other adapter while PPPoE is down, so it would never dial.'
     $l += 'rem "rasdial" with no args prints the connected entry names - matching the entry'
     $l += 'rem name is language independent, unlike parsing the localized status text.'
+    $l += 'rem The whole line must match, so PPPoE2 being online does not count as PPPoE.'
+    $l += 'rem Do not use findstr /X here: rasdial ends lines with LF only and it never matches.'
     $l += 'setlocal'
     $l += 'set "LOG=' + $script:DialLog + '"'
     $l += 'set "ENTRY=' + $Entry + '"'
     $l += 'for %%A in ("%LOG%") do if %%~zA GTR 1000000 del "%LOG%"'
-    $l += 'rasdial | find /I "%ENTRY%" >nul 2>&1'
-    $l += 'if not errorlevel 1 goto :online'
+    $l += 'for /f "tokens=*" %%L in (''rasdial'') do if /I "%%L"=="%ENTRY%" goto :online'
     $l += $cmd + ' >>"%LOG%" 2>&1'
     $l += 'echo [%date% %time%] dial exit=%errorlevel% >>"%LOG%"'
     $l += 'goto :eof'
@@ -404,6 +408,14 @@ function Install-AutoDial {
             return $res
         }
         $res.Lines += ('✓ 監看工作 ' + $script:TaskWatch + ' 已建立(每分鐘檢查一次)')
+    } elseif (Test-TaskExists $script:TaskWatch) {
+        # 這次沒勾,上次裝的監看工作要拿掉,不然還是會每分鐘重撥
+        $r2 = Invoke-Native 'schtasks.exe' ('/Delete /TN "' + $script:TaskWatch + '" /F')
+        if ($r2.Code -ne 0) {
+            $res.Lines += ('✗ 刪除舊的監看工作失敗(exit=' + $r2.Code + '),它還會每分鐘重撥:' + $r2.Text)
+            return $res
+        }
+        $res.Lines += ('✓ 沒有勾選每分鐘檢查,已刪除舊的監看工作 ' + $script:TaskWatch)
     }
 
     $res.Ok = $true
@@ -416,6 +428,12 @@ function Remove-AutoDial {
         $r = Invoke-Native 'schtasks.exe' ('/Delete /TN "' + $t + '" /F')
         if ($r.Code -eq 0) { $lines += ('✓ 已刪除排程 ' + $t) }
         else { $lines += ('- 排程 ' + $t + ' 不存在或刪除失敗(exit=' + $r.Code + ')') }
+    }
+    if (Test-Path -LiteralPath $script:DialBat) {
+        try {
+            Remove-Item -LiteralPath $script:DialBat -Force -ErrorAction Stop
+            $lines += ('✓ 已刪除 ' + $script:DialBat + '(裡面可能有明碼密碼)')
+        } catch { $lines += ('✗ 刪不掉 ' + $script:DialBat + ',裡面可能有明碼密碼,請手動刪除:' + $_.Exception.Message) }
     }
     return $lines
 }
@@ -814,7 +832,7 @@ function Invoke-Dial {
     $arg = '"' + $e.Name + '"'
     if ($UseTypedCred) {
         if (-not $txtUser.Text) { Add-LogErr '請先填帳號'; return }
-        if (-not (Test-CredText $txtUser.Text) -or -not (Test-CredText $txtPass.Text)) { Add-LogErr $script:CredHint; return }
+        if (-not (Test-CredText $txtUser.Text -DialOnly) -or -not (Test-CredText $txtPass.Text -DialOnly)) { Add-LogErr $script:DialHint; return }
         $arg += ' ' + $txtUser.Text + ' ' + $txtPass.Text
     }
     $arg += ' /PHONEBOOK:"' + $e.Pbk + '"'
@@ -962,9 +980,9 @@ $btnRemove.Add_Click({
     if (-not (Test-Elevated)) { Add-LogErr '需要系統管理員權限,請用 PPPoE_AutoDial_v1.0.bat 啟動'; return }
     Add-LogHead '移除自動撥號'
     foreach ($l in (Remove-AutoDial)) {
-        if ($l -like '✓*') { Add-LogOk $l } else { Add-LogLine $l }
+        if ($l -like '✓*') { Add-LogOk $l } elseif ($l -like '✗*') { Add-LogErr $l } else { Add-LogLine $l }
     }
-    Add-LogLine ('保留 ' + $script:WorkDir + '(dial.bat 與 log 沒有刪除,要清請自行刪目錄)')
+    Add-LogLine ('保留 ' + $script:WorkDir + '(log 沒有刪除,要清請自行刪目錄)')
     Update-Status
 })
 

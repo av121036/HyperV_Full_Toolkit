@@ -6,7 +6,8 @@ REM  Run it right after the game shows its error. Read-only.
 REM  Writes Desktop\GameLog_<time>.txt and opens it in Notepad:
 REM    1. Event logs (Application / System / CodeIntegrity / Hyper-V)
 REM    2. Windows Error Reporting crash folders
-REM    3. Recently updated .log/.txt files (game folders + AppData)
+REM    3. Recently updated .log/.txt files (game folders + AppData;
+REM       Documents: .log only)
 REM
 REM  Default range = last 1 hour. For a longer range, run it from cmd
 REM  with hours as the first argument, e.g.  Game_Log_Collect_v1.0.bat 3
@@ -27,12 +28,19 @@ if "%HRS%"=="" set "HRS=1"
 echo Collecting the last %HRS% hour(s) of logs, please wait ...
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Hours %HRS%
+set "RC=%errorlevel%"
 del /f /q "%PS1_DIR%\*.ps1" >nul 2>&1
 rd "%PS1_DIR%" >nul 2>&1
 echo.
+if not "%RC%"=="0" goto failed
 echo Done. The report is on your Desktop (GameLog_*.txt).
 pause
 exit /b 0
+
+:failed
+echo [X] The report was NOT saved. Read the message above.
+pause
+exit /b %RC%
 
 :nops1
 echo [X] Failed to extract the PowerShell part: %PS1%
@@ -47,7 +55,7 @@ exit /b 1
 #    1. Windows 事件記錄:應用程式 / 系統 / CodeIntegrity / Hyper-V 客體
 #       (只收 重大/錯誤/警告)
 #    2. Windows 錯誤報告(WER):程式當掉會留 AppCrash_xxx.exe_ 資料夾
-#    3. 最近有更新的 .log / .txt(遊戲資料夾 + AppData),附每檔最後 40 行
+#    3. 最近有更新的 .log / .txt(遊戲資料夾 + AppData;「文件」只收 .log),附每檔最後 40 行
 #
 #  注意:GLFW #65544 那種「遊戲自己跳的錯誤視窗」不是當掉,Windows 事件
 #  記錄很可能沒有任何紀錄,這是正常的;第 3 段遊戲自己的 log 才可能有。
@@ -65,7 +73,7 @@ $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 function Write-Rep {
     param([string]$Text = '', [string]$Color = 'Gray')
     Write-Host $Text -ForegroundColor $Color
-    [IO.File]::AppendAllText($out, $Text + "`r`n", $utf8Bom)
+    try { [IO.File]::AppendAllText($out, $Text + "`r`n", $utf8Bom) } catch { $script:saveErr = $_.Exception.Message }
 }
 
 Write-Rep ('=' * 64) 'Cyan'
@@ -119,7 +127,8 @@ Write-Rep ''
 Write-Rep '[3] 最近有更新的 .log / .txt(遊戲自己的紀錄最可能在這)' 'Yellow'
 $gameRoots = @("${env:ProgramFiles(x86)}\NC", "${env:ProgramFiles(x86)}\NCSOFT", "$env:ProgramFiles\NC",
                 "$env:ProgramFiles\NCSOFT", 'C:\NCSOFT') | Where-Object { $_ -and (Test-Path $_) }
-$otherRoots = @($env:LOCALAPPDATA, $env:APPDATA, ([Environment]::GetFolderPath('MyDocuments'))) |
+$docs = [Environment]::GetFolderPath('MyDocuments')
+$otherRoots = @($env:LOCALAPPDATA, $env:APPDATA, $docs) |
               Where-Object { $_ -and (Test-Path $_) }
 # 瀏覽器、聊天軟體、遠端桌面、NVIDIA 介面、系統元件、暫存這些會一直寫 log 的雜訊排掉
 # (主機實測不排會被 Discord / Riot / NVIDIA Overlay / leveldb 洗版)
@@ -133,7 +142,9 @@ function Find-RecentLogs($roots) {
 Write-Rep ("    遊戲資料夾: {0}" -f $(if ($gameRoots) { $gameRoots -join ', ' } else { '(沒找到 NC / NCSOFT 資料夾)' }))
 # 遊戲資料夾的 log 優先,剩下名額給 AppData / 文件
 $gameFiles = @(Find-RecentLogs $gameRoots | Select-Object -First 8)
-$otherFiles = @(Find-RecentLogs $otherRoots | Select-Object -First (12 - $gameFiles.Count))
+# 「文件」只收 .log:裡面的 .txt 多半是使用者自己的筆記,不該跟著報告傳出去
+$otherFiles = @(Find-RecentLogs $otherRoots |
+    Where-Object { $_.Extension -eq '.log' -or -not $docs -or -not $_.FullName.StartsWith($docs + '\', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First (12 - $gameFiles.Count))
 $files = @($gameFiles + $otherFiles)
 if ($files.Count -eq 0) {
     Write-Rep '    (沒有找到最近更新的 log 檔)'
@@ -150,6 +161,10 @@ if ($files.Count -eq 0) {
 }
 
 Write-Rep ''
-Write-Rep "報告已存: $out" 'Cyan'
+if (-not $script:saveErr) { Write-Rep "報告已存: $out" 'Cyan' }
+if ($script:saveErr) {
+    Write-Host "[X] 報告沒有存成功(或內容不完整): $script:saveErr" -ForegroundColor Red
+    exit 1
+}
 if (-not $NoOpen) { Start-Process notepad.exe -ArgumentList "`"$out`"" }
 exit 0

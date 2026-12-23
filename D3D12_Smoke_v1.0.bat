@@ -53,7 +53,7 @@ exit /b 1
 #  Mesa d3d12 模式 = OpenGL 翻成 D3D12,D3D12 建不了裝置 Mesa 就一定失敗。
 #
 #  測什麼:
-#    1. VM 看到的顯示卡(WMI)+ HostDriverStore 裡的 NVIDIA 驅動套件版本
+#    1. VM 看到的顯示卡(WMI)+ HostDriverStore 裡的顯示驅動套件版本
 #    2. Mesa 相關系統環境變數
 #    3. DXGI 列舉每張卡,逐張 D3D12CreateDevice(FL 12_0 / 11_0)+ 預設卡
 #    4. 自動判讀
@@ -202,16 +202,19 @@ if (-not $Append) {
     if ($vcs.Count -eq 0) { Write-Rep '  (WMI 查不到任何顯示卡)' 'Red' }
 
     Write-Rep ''
-    Write-Rep '[HostDriverStore 內的 NVIDIA 驅動套件]  (主機搬進來的;版本要等於主機現用版本)' 'Yellow'
+    Write-Rep '[HostDriverStore 內的顯示驅動套件]  (主機搬進來的;版本要等於主機現用版本)' 'Yellow'
     $hds = Join-Path $env:SystemRoot 'System32\HostDriverStore\FileRepository'
     if (Test-Path $hds) {
-        $pk = @(Get-ChildItem $hds -Directory -ErrorAction SilentlyContinue |
-                Where-Object { Test-Path (Join-Path $_.FullName 'nvoglv64.dll') })
-        foreach ($p in $pk) {
-            $ver = (Get-Item (Join-Path $p.FullName 'nvoglv64.dll')).VersionInfo.FileVersion
-            Write-Rep ("  - {0}  (nvoglv64.dll {1}, 資料夾時間 {2:yyyy-MM-dd})" -f $p.Name, $ver, $p.LastWriteTime)
+        # NVIDIA 認 nvoglv64.dll;AMD 認 amdkmdag.sys (放在套件的子資料夾裡,要遞迴找)
+        $pkCount = 0
+        foreach ($p in @(Get-ChildItem $hds -Directory -ErrorAction SilentlyContinue)) {
+            $mark = Get-Item (Join-Path $p.FullName 'nvoglv64.dll') -ErrorAction SilentlyContinue
+            if (-not $mark) { $mark = Get-ChildItem $p.FullName -Filter 'amdkmdag.sys' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1 }
+            if (-not $mark) { continue }
+            $pkCount++
+            Write-Rep ("  - {0}  ({1} {2}, 資料夾時間 {3:yyyy-MM-dd})" -f $p.Name, $mark.Name, $mark.VersionInfo.FileVersion, $p.LastWriteTime)
         }
-        if ($pk.Count -eq 0) { Write-Rep '  (有 HostDriverStore 但找不到含 nvoglv64.dll 的套件)' 'Red' }
+        if ($pkCount -eq 0) { Write-Rep '  (有 HostDriverStore 但找不到含 nvoglv64.dll (NVIDIA) 或 amdkmdag.sys (AMD) 的套件)' 'Red' }
     } else {
         Write-Rep "  (沒有 $hds → 主機驅動從沒搬進這台 VM)" 'Red'
     }

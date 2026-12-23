@@ -30,6 +30,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAl
 if %errorLevel% neq 0 goto :extractfail
 if not exist "%VDE_PS1%" goto :extractfail
 
+echo Do NOT close this window while it is running (the VHDX would stay mounted).
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%VDE_PS1%" %*
 set "VDE_RC=%errorLevel%"
 del /f /q "%VDE_PS1%" >nul 2>&1
@@ -39,8 +40,8 @@ exit /b %VDE_RC%
 
 :elevate
 echo Requesting administrator privileges...
-powershell.exe -NoProfile -Command "if($env:VDE_ARGS){Start-Process -FilePath $env:VDE_SELF -ArgumentList $env:VDE_ARGS -Verb RunAs}else{Start-Process -FilePath $env:VDE_SELF -Verb RunAs}"
-exit /b
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; if($env:VDE_ARGS){$q=[char]34; $p=Start-Process cmd.exe -ArgumentList ('/s /c '+$q+$q+$env:VDE_SELF+$q+' '+$env:VDE_ARGS+$q) -Verb RunAs -Wait -PassThru; if($null -eq $p.ExitCode){exit 1}; exit $p.ExitCode}else{Start-Process -FilePath $env:VDE_SELF -Verb RunAs}"
+exit /b %errorLevel%
 
 :extractfail
 echo.
@@ -475,7 +476,10 @@ function Invoke-VmDiskExpand {
             $ans = Read-Host '      確定執行?(Y/N)'
             if ($ans -notmatch '^[Yy]') {
                 Write-L '已取消,沒有變動任何東西。' 'WARN'
-                if ($wasRunning) { Start-VM -VM $info.VM -ErrorAction SilentlyContinue; Write-L 'VM 已重新啟動' }
+                if ($wasRunning) {
+                    try { Start-VM -VM $info.VM -ErrorAction Stop; Write-L 'VM 已重新啟動' }
+                    catch { Write-L "VM 重新啟動失敗:$($_.Exception.Message)" 'ERR' }
+                }
                 return $false
             }
         }
@@ -525,7 +529,7 @@ function Invoke-VmDiskExpand {
         if ($ok) {
             Write-L '重新啟動 VM ...' 'STEP'
             try { Start-VM -VM $info.VM -ErrorAction Stop; Write-L '已啟動' 'OK' }
-            catch { Write-L "啟動失敗:$($_.Exception.Message)" 'ERR' }
+            catch { Write-L "擴充已完成,但 VM 啟動失敗:$($_.Exception.Message)" 'ERR'; $ok = $false }
         } else {
             Write-L 'VM 原本是開機狀態,因為流程失敗所以沒有自動開回去,請先看上面的錯誤。' 'WARN'
         }

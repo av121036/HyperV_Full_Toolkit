@@ -197,7 +197,7 @@ if ($isVM) {
     if ($cont -notmatch '^[Yy]') { exit 1 }
 }
 
-$startConfirm = Read-WithDefault -Prompt '`n要開始執行兩階段設定嗎? (Y/N)' -Default 'Y' -Seconds 8
+$startConfirm = Read-WithDefault -Prompt '`n要開始執行兩階段設定嗎? (Y/N,要按 Y 才會開始)' -Default 'N' -Seconds 8
 if ($startConfirm -notmatch '^[Yy]') {
     W-Warn '使用者取消'
     exit 0

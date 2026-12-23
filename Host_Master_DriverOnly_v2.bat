@@ -13,7 +13,8 @@ REM      is unchanged from v1.1; AMD is newly supported.
 REM      Extra arguments are forwarded to the .ps1:
 REM        -Preview        scan host + list VMs, change nothing
 REM        -VMName <name>  skip the VM menu (exact name)
-REM        -Yes            answer Y to every prompt
+REM        -Yes            answer Y to every prompt (with 2+ supported GPUs
+REM                        it still asks which GPU to use; so does -Preview)
 REM        -CleanOld       wipe old same-vendor driver files in the VHDX
 REM                        before copying (clean reinstall), no prompt
 REM        -NoCleanOld     skip the wipe, no prompt
@@ -23,6 +24,7 @@ REM ============================================================
 title Host Master DriverOnly v2 - GPU Passthrough + Driver Copy (NVIDIA/AMD, No Games)
 
 net session >nul 2>&1
+if %errorlevel% neq 0 fltmc >nul 2>&1
 if %errorlevel% neq 0 goto :noadmin
 
 rem --- single-file edition: the PowerShell part is stored at the end of this file.
@@ -253,6 +255,9 @@ $VendorProfiles = @{
         )
     }
 }
+
+# 失敗的項目都記在這裡,結尾列出並回 exit 1
+$problems = @()
 
 W-Title 'GPU-PV 直通 + 驅動複製工具 DriverOnly v2 (廠牌無關:NVIDIA / AMD 自動偵測,不搬遊戲)'
 W-Info ("MMIO Low/High = ${MMIO_LOW_GB}GB / ${MMIO_HIGH_GB}GB  |  GPU 配額 = ${GPU_QUOTA_PCT}%")
@@ -638,7 +643,7 @@ W-OK ('已選擇: ' + $vmName)
 # =========================================================
 #  2. 確認 VM 已關機 (GPU-PV 設定與掛載 VHDX 都需要)
 # =========================================================
-if ([string]$vm.State -like '*Saved') {
+if ([string]$vm.State -match '^(Fast)?Sav') {
     W-Err 'VM 目前是「已儲存」狀態,無法修改設定。請先啟動 VM,在 VM 內正常關機後再跑一次 (本工具不會捨棄已儲存的狀態)'
     exit 1
 }
@@ -648,6 +653,7 @@ if ($vm.State -ne 'Off') {
     if (Ask-YN '要立即關機嗎?') {
         W-Step ('關閉 ' + $vmName)
         Stop-VM -VM $vm -Force -ErrorAction Stop
+        for ($n = 0; $n -lt 15 -and (Get-VM -Id $vm.Id).State -ne 'Off'; $n++) { Start-Sleep -Seconds 2 }   # 狀態可能晚一點才變成 Off
         $vm = Get-VM -Id $vm.Id
         if ($vm.State -ne 'Off') {
             W-Err ('VM 沒有關機成功 (目前狀態: ' + $vm.State + '),未做任何變更')
@@ -713,7 +719,7 @@ if ($currentCores -lt 4) {
         try {
             Set-VMProcessor -VM $vm -Count 4 -ErrorAction Stop
             W-OK 'CPU 已設為 4 核'
-        } catch { W-Err ('CPU 設定失敗: ' + $_.Exception.Message) }
+        } catch { W-Err ('CPU 設定失敗: ' + $_.Exception.Message); $problems += 'CPU 核心數' }
     }
 }
 
@@ -721,19 +727,19 @@ W-Step '停用動態記憶體'
 try {
     Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -ErrorAction Stop
     W-OK '動態記憶體已停用'
-} catch { W-Err ('失敗: ' + $_.Exception.Message) }
+} catch { W-Err ('失敗: ' + $_.Exception.Message); $problems += '停用動態記憶體' }
 
 W-Step '停用自動檢查點'
 try {
     Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -ErrorAction Stop
     W-OK '檢查點已關閉'
-} catch { W-Err ('失敗: ' + $_.Exception.Message) }
+} catch { W-Err ('失敗: ' + $_.Exception.Message); $problems += '停用自動檢查點' }
 
 W-Step '設定自動停機動作為關機'
 try {
     Set-VM -VM $vm -AutomaticStopAction ShutDown -ErrorAction Stop
     W-OK 'AutomaticStopAction = ShutDown'
-} catch { W-Err ('失敗: ' + $_.Exception.Message) }
+} catch { W-Err ('失敗: ' + $_.Exception.Message); $problems += '自動停機動作' }
 
 W-Step "設定 GPU-PV 必要參數 (MMIO ${MMIO_LOW_GB}G/${MMIO_HIGH_GB}G + Cache)"
 try {
@@ -741,7 +747,7 @@ try {
     Set-VM -VM $vm -LowMemoryMappedIoSpace ([uint64]($MMIO_LOW_GB * 1GB))
     Set-VM -VM $vm -HighMemoryMappedIoSpace ([uint64]($MMIO_HIGH_GB * 1GB))
     W-OK "GuestControlledCacheTypes=True, LowMMIO=${MMIO_LOW_GB}GB, HighMMIO=${MMIO_HIGH_GB}GB"
-} catch { W-Err ('失敗: ' + $_.Exception.Message) }
+} catch { W-Err ('失敗: ' + $_.Exception.Message); $problems += 'MMIO 參數' }
 
 $vmMem = Get-VMMemory -VM $vm
 W-Info ('VM 記憶體: {0:N0} MB (Startup), 動態記憶體: {1}' -f `
@@ -754,6 +760,7 @@ if (($vmMem.Startup / 1GB) -lt 4) {
 #  4. 重新加入 GPU 分區介面卡 (清掉重複掛載,只留 1 個)
 # =========================================================
 W-Step '重新加入 GPU 分區介面卡'
+$quotaSet = $false
 $gpuBindBad = $false
 try {
     $existing = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue)
@@ -786,6 +793,10 @@ try {
             $gpuBindBad = $true
             W-Err ('VM 綁到的不是選中的那張 GPU: ' + $pgpu.Name)
         }
+    } elseif ($pgpus.Count -gt 1 -and -not $gpuBindBad) {
+        # 主機只有一張可分割 GPU 時不會拿錯卡,讀不到路徑不影響
+        $gpuBindBad = $true
+        W-Err '讀不到介面卡的 InstancePath,無法確認 VM 拿到的是不是選中的那張 GPU'
     }
 
     $gpuAdapter = Get-VMGpuPartitionAdapter -VM $vm | Select-Object -First 1
@@ -827,7 +838,7 @@ try {
     } else {
         W-Err ('介面卡數應為 1,實際 ' + $afterN)
     }
-} catch { W-Err ('失敗: ' + $_.Exception.Message) }
+} catch { W-Err ('失敗: ' + $_.Exception.Message); $problems += 'GPU 分區介面卡' }
 
 # =========================================================
 #  5. 掛載 VHDX 並複製驅動
@@ -857,6 +868,8 @@ foreach ($hdd in $hdds) {
     } catch {
         W-Warn ('掛載失敗: ' + $_.Exception.Message)
         W-Info '若是上次執行中斷、磁碟還掛在主機上,請先在磁碟管理「中斷連結 VHD」再重跑'
+        # 掛不起來的可能就是系統碟:馬上停,不要去寫別顆剛好也有 Windows 的磁碟 (實體磁碟的路徑不是 .vhdx,照舊跳過)
+        if ($vhdPath -match '\.a?vhdx?$') { throw '有磁碟掛載不起來,無法確定系統碟是哪一顆,先停止。請關掉佔用它的程式後重跑' }
         continue
     }
     try {
@@ -865,16 +878,18 @@ foreach ($hdd in $hdds) {
         if ($parts.Count -eq 0) {
             throw '找不到可掛載的分區'
         }
-        $sysPart = $parts[0]
-        if (-not $sysPart.DriveLetter) {
-            Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber -AssignDriveLetter
-            Start-Sleep -Seconds 1
-            $sysPart = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $sysPart.PartitionNumber
+        # 從大到小逐個分割區找 Windows\System32 (資料分割區可能比系統分割區大)
+        $sysPart = $null
+        foreach ($part in $parts) {
+            if (-not $part.DriveLetter) {
+                Add-PartitionAccessPath -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber -AssignDriveLetter
+                Start-Sleep -Seconds 1
+                $part = Get-Partition -DiskNumber $mountedDisk.DiskNumber -PartitionNumber $part.PartitionNumber
+            }
+            if ($part.DriveLetter -and (Test-Path ($part.DriveLetter + ':\Windows\System32'))) { $sysPart = $part; break }
         }
+        if (-not $sysPart) { throw '找不到 Windows\System32,這個 VHDX 可能不是 Windows 系統碟' }
         $driveLetter = $sysPart.DriveLetter
-        if (-not (Test-Path (Join-Path ($driveLetter + ':') 'Windows\System32'))) {
-            throw ('找不到 ' + $driveLetter + ':\Windows\System32,這個 VHDX 可能不是 Windows 系統碟')
-        }
         $vmDrive = $driveLetter + ':'
         W-OK ('VHDX 已掛載到 ' + $vmDrive)
         break
@@ -1039,7 +1054,8 @@ foreach ($folder in ($copySet + $extraSameVer)) {
     W-Step ('複製 DriverStore: ' + $folder.Name)
     try {
         if (Test-Path $destFolder) {
-            Remove-Item $destFolder -Recurse -Force -ErrorAction SilentlyContinue
+            # 刪不乾淨就算失敗:資料夾還在時 Copy-Item 會複製成多一層的子資料夾
+            Remove-Item $destFolder -Recurse -Force -ErrorAction Stop
         }
         Copy-Item -Path $folder.FullName -Destination $destFolder -Recurse -Force -ErrorAction Stop
         $hdsOK++
@@ -1405,12 +1421,22 @@ if (-not $copyDone -or $dismountFailed) {
 # =========================================================
 #  7. 結尾
 # =========================================================
-W-Title ('完成 - GPU-PV 直通配置 DriverOnly v2 (' + $vendorName + ',未搬任何遊戲)')
+$gpuNow = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue).Count
+if ($gpuNow -ne 1) { $problems += ('GPU 分區介面卡數應為 1,實際 ' + $gpuNow) }
+if ($gpuNow -gt 0 -and -not $quotaSet) { $problems += 'GPU 配額沒有寫入' }
+if ($missingCritical -gt 0 -or $verMismatch -gt 0 -or $hdsFail -gt 0) { $problems += '驅動檔案不完整或版本不符' }
+if ($flatFail -gt 0) { $problems += ('驅動檔寫入 VM 失敗 ' + $flatFail + ' 次 (同一檔重試也算)') }
+if ($gpuBindBad) { $problems += ('GPU 已加入,但無法確定是選中的那張 ' + $vendorName + ':請開機後在 VM 的裝置管理員確認顯示卡') }
+if ($problems.Count -eq 0) {
+    W-Title ('完成 - GPU-PV 直通配置 DriverOnly v2 (' + $vendorName + ',未搬任何遊戲)')
+} else {
+    W-Title ('結束 - 有 ' + $problems.Count + ' 項失敗 (DriverOnly v2,' + $vendorName + ')')
+    foreach ($p in $problems) { W-Err ('  ' + $p) }
+}
 
 Write-Host ''
 Write-Host '目前 VM 狀態:' -ForegroundColor White
 $vmNow = Get-VM -Id $vm.Id
-$gpuNow = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction SilentlyContinue).Count
 W-Info ('名稱           : ' + $vmNow.Name)
 W-Info ('狀態           : ' + $vmNow.State)
 W-Info ('GPU 分區介面卡 : ' + $gpuNow + ' 個 (應為 1)')
@@ -1455,4 +1481,4 @@ if (Ask-YN '要立即啟動 VM 嗎?') {
 }
 
 Write-Host ''
-if ($gpuNow -eq 1 -and -not $gpuBindBad -and $missingCritical -eq 0 -and $verMismatch -eq 0 -and $hdsFail -eq 0 -and $flatFail -eq 0) { exit 0 } else { exit 1 }
+if ($problems.Count -eq 0) { exit 0 } else { exit 1 }

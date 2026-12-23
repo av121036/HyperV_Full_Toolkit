@@ -388,6 +388,7 @@ while ($true) {
     W-Title '建立摘要'
     Write-Host (' VM 名稱      : {0}' -f $vmName)        -ForegroundColor White
     Write-Host (' 世代         : Generation {0}' -f $DEFAULT_GENERATION) -ForegroundColor White
+    if ($DEFAULT_GENERATION -eq 2) { W-Info '              (VHDX 若是從第 1 代 VM (MBR) 來的,用第 2 代會開不了機)' }
     Write-Host (' 記憶體       : {0} GB (動態={1})' -f $memGB, $DEFAULT_DYNAMIC_MEM) -ForegroundColor White
     Write-Host (' vCPU         : {0}' -f $cpuCount)      -ForegroundColor White
     Write-Host (' 檢查點       : {0}' -f $(if ($DEFAULT_DISABLE_CHECKPOINT) { '關閉 (Disabled)' } else { '預設 (Standard)' })) -ForegroundColor White
@@ -450,12 +451,23 @@ while ($true) {
         }
 
         if ($createdOK) {
+            $setFailed = @()
             try {
-                Set-VMProcessor -VM $newVM -Count $cpuCount -ErrorAction Stop
-                W-OK "vCPU 設成 $cpuCount"
+                try {
+                    Set-VMProcessor -VM $newVM -Count $cpuCount -ErrorAction Stop
+                    W-OK "vCPU 設成 $cpuCount"
+                } catch {
+                    W-Err "vCPU 設定失敗: $($_.Exception.Message)"
+                    $setFailed += 'vCPU'
+                }
 
-                Set-VMMemory -VM $newVM -DynamicMemoryEnabled $DEFAULT_DYNAMIC_MEM -ErrorAction Stop
-                W-OK ("動態記憶體 = {0}" -f $DEFAULT_DYNAMIC_MEM)
+                try {
+                    Set-VMMemory -VM $newVM -DynamicMemoryEnabled $DEFAULT_DYNAMIC_MEM -ErrorAction Stop
+                    W-OK ("動態記憶體 = {0}" -f $DEFAULT_DYNAMIC_MEM)
+                } catch {
+                    W-Err "動態記憶體設定失敗: $($_.Exception.Message)"
+                    $setFailed += '動態記憶體'
+                }
 
                 if ($DEFAULT_DISABLE_CHECKPOINT) {
                     try {
@@ -463,6 +475,7 @@ while ($true) {
                         W-OK '檢查點已關閉 (AutomaticCheckpoints=False, CheckpointType=Disabled)'
                     } catch {
                         W-Warn ("檢查點關閉失敗 (建立後可手動到 Hyper-V 管理員調整): $($_.Exception.Message)")
+                        $setFailed += '檢查點'
                     }
                 }
 
@@ -475,16 +488,24 @@ while ($true) {
                         }
                     } catch {
                         W-Warn "設定開機順序失敗 (可手動到 Hyper-V 管理員調): $($_.Exception.Message)"
+                        $setFailed += '開機順序'
                     }
                 }
 
                 $vmCreatedCount++
-                W-OK "[$vmCreatedCount] 完成: $vmName"
+                if ($setFailed.Count -eq 0) {
+                    W-OK "[$vmCreatedCount] 完成: $vmName"
+                } else {
+                    $anyFailed = $true
+                    W-Err "[$vmCreatedCount] $vmName 已建立,但這些設定失敗: $($setFailed -join '、')。請到 Hyper-V 管理員手動調整"
+                }
             } catch {
+                $anyFailed = $true
                 W-Err "後續設定失敗: $($_.Exception.Message)"
                 W-Info "VM 已建立但部分屬性沒設好,請到 Hyper-V 管理員手動調整或刪除重建。"
             }
         } else {
+            $anyFailed = $true
             # 嘗試把已建到一半的同名 VM 移掉,避免下次衝突 (不會碰到 VHDX)
             $partial = Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $vmName }
             if ($partial) {
@@ -504,3 +525,4 @@ Write-Host ''
 W-Title '收工'
 W-Info "本次共建立 $vmCreatedCount 台 VM"
 Write-Host ''
+if ($anyFailed) { exit 1 }

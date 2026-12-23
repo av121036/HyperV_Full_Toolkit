@@ -26,6 +26,7 @@ set "PS1_DIR=%TEMP%\VM_FileSync_v1.0_%RANDOM%%RANDOM%"
 set "PS1=%PS1_DIR%\VM_FileSync_GUI_v1.0.ps1"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$p=[regex]::Split([IO.File]::ReadAllText($env:PS1_SELF,[Text.Encoding]::UTF8),'(?m)^#:PS1_FILE (.+?)\r?\n'); [void][IO.Directory]::CreateDirectory($env:PS1_DIR); for($i=1;$i -lt $p.Count;$i+=2){[IO.File]::WriteAllText((Join-Path $env:PS1_DIR $p[$i]),$p[$i+1],(New-Object Text.UTF8Encoding($true)))}"
 if not exist "%PS1%" goto :nogui
+echo Do NOT close this window while a sync is running (the VHDX would stay mounted).
 if defined VFS_ARGS goto :cli
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%PS1%"
@@ -45,8 +46,8 @@ exit /b %RC%
 
 :elevate
 echo Requesting administrator privileges...
-powershell.exe -NoProfile -Command "$f=$env:VFS_SELF; if($env:VFS_ARGS){Start-Process -FilePath $f -ArgumentList $env:VFS_ARGS -Verb RunAs}else{Start-Process -FilePath $f -Verb RunAs}"
-goto :eof
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $f=$env:VFS_SELF; if($env:VFS_ARGS){$q=[char]34; $p=Start-Process cmd.exe -ArgumentList ('/s /c '+$q+$q+$f+$q+' '+$env:VFS_ARGS+$q) -Verb RunAs -Wait -PassThru; if($null -eq $p.ExitCode){exit 1}; exit $p.ExitCode}else{Start-Process -FilePath $f -Verb RunAs}"
+exit /b %errorlevel%
 
 :nogui
 echo.
@@ -393,7 +394,7 @@ $btnVMRefresh.Add_Click({ Refresh-VMList })
 $btnBrowseSource.Add_Click({
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
     $dlg.Description = '選擇要同步進 VM 的來源資料夾'
-    if (Test-Path $txtSource.Text) { $dlg.SelectedPath = $txtSource.Text }
+    if (Test-Path -LiteralPath $txtSource.Text) { $dlg.SelectedPath = $txtSource.Text }
     if ($dlg.ShowDialog() -eq 'OK') { $txtSource.Text = $dlg.SelectedPath }
 })
 
@@ -405,7 +406,7 @@ $btnStart.Add_Click({
         if (@($names).Count -eq 0) { Log-Err '請先勾選至少一個要同步的 VM'; return }
 
         $src = $txtSource.Text.Trim()
-        if (-not $src -or -not (Test-Path $src)) { Log-Err ('來源資料夾不存在: ' + $src); return }
+        if (-not $src -or -not (Test-Path -LiteralPath $src)) { Log-Err ('來源資料夾不存在: ' + $src); return }
 
         $dest = $txtDest.Text.Trim()
         if (-not $dest) { Log-Err '目的路徑不能是空的'; return }
@@ -804,7 +805,7 @@ function Set-GuestExclusionOffline {
                 }
                 # 備份後附加,絕不改動既有位元組
                 $bak = "$polFile.bak-$(Get-Date -Format 'yyyyMMddHHmmss')"
-                Copy-Item $polFile $bak -Force
+                Copy-Item $polFile $bak -Force -ErrorAction Stop
                 Write-L "既有 Registry.pol 已備份:$bak"
                 $out = New-Object byte[] ($existing.Length + $entry.Length)
                 [Array]::Copy($existing, 0, $out, 0, $existing.Length)
@@ -885,7 +886,7 @@ function Update-GptIni {
     if (-not $hasCse) { $result += "gPCMachineExtensionNames=$cse" }
     if (-not $hasVer) { $result += "Version=$newVer" }
 
-    Copy-Item $GptPath "$GptPath.bak-$(Get-Date -Format 'yyyyMMddHHmmss')" -Force
+    Copy-Item $GptPath "$GptPath.bak-$(Get-Date -Format 'yyyyMMddHHmmss')" -Force -ErrorAction Stop
     [System.IO.File]::WriteAllText($GptPath, (($result -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
     Write-L "gpt.ini 版本已更新為 $newVer"
 }
@@ -1095,15 +1096,20 @@ function Find-DestLink {
         }
         if ([IO.File]::GetAttributes($cur) -band $link) { return $cur }
     }
+    # 列舉時加 \\?\ 前綴,超過 260 字元的路徑才讀得到;回傳前再拿掉
+    $srcBase = [IO.Path]::GetFullPath($SourcePath).TrimEnd('\')
+    if ($srcBase -match '^[A-Za-z]:') { $srcBase = '\\?\' + $srcBase }
+    elseif ($srcBase -match '^\\\\[^?.]') { $srcBase = '\\?\UNC' + $srcBase.Substring(1) }
+    $cur = '\\?\' + $cur
     $stack = New-Object System.Collections.Generic.Stack[string]
     $stack.Push($cur)
     while ($stack.Count -gt 0) {
         $dir = New-Object IO.DirectoryInfo $stack.Pop()
         foreach ($e in $dir.EnumerateFileSystemInfos()) {
-            $src = $SourcePath.TrimEnd('\') + $e.FullName.Substring($cur.Length)
+            $src = $srcBase + $e.FullName.Substring($cur.Length)
             if (-not ($UseMirror -or [IO.Directory]::Exists($src) -or [IO.File]::Exists($src))) { continue }
             if ($e.Attributes -band $link) {
-                return $e.FullName
+                return $e.FullName.Substring(4)
             } elseif ($e -is [IO.DirectoryInfo]) {
                 $stack.Push($e.FullName)
             }
@@ -1198,6 +1204,13 @@ function Copy-ToOfflineVm {
     return $success
 }
 
+# 去掉結尾的 \,但磁碟根目錄要保留(D: 的意思是 D 槽的「目前目錄」,不是根目錄)
+function Get-SourceRoot([string]$Path) {
+    $r = $Path.TrimEnd('\')
+    if ($r.EndsWith(':')) { $r += '\' }
+    return $r
+}
+
 # =============================================================================
 #  路線 B-2:VM 開機中、沒有帳密 -> Copy-VMFile
 #
@@ -1225,9 +1238,10 @@ function Copy-ToRunningVmViaVMFile {
         Write-L '排除請擇一:①VM 關機時跑一次本工具(寫群組原則檔)②提供 -GuestCredential 走 PowerShell Direct。' 'INFO'
     }
 
-    $root  = $SourcePath.TrimEnd('\')
-    $files = @(Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue)
-    if ($files.Count -eq 0) {
+    $root  = Get-SourceRoot $SourcePath
+    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable readErr)
+    foreach ($e in $readErr) { Write-L "  讀不到:$($e.Exception.Message)" 'ERR' }
+    if ($files.Count -eq 0 -and $readErr.Count -eq 0) {
         Write-L "來源沒有任何檔案:$root" 'WARN'
         return $true
     }
@@ -1262,6 +1276,10 @@ function Copy-ToRunningVmViaVMFile {
         if ($script:GuiMode) { [System.Windows.Forms.Application]::DoEvents() }
     }
 
+    if ($readErr.Count -gt 0) {
+        Write-L "Copy-VMFile 結束:成功 $ok、失敗 $fail,另有 $($readErr.Count) 個來源項目讀不到,沒有推送" 'ERR'
+        return $false
+    }
     if ($fail -eq 0) {
         Write-L "Copy-VMFile 完成:$ok 個檔案全部推送成功" 'OK'
         return $true
@@ -1288,7 +1306,7 @@ function Copy-ToRunningVm {
             Write-L "[乾跑] 有帳密 → 用 PowerShell Direct 連進「$($Info.Name)」,把 $SourcePath 複製到 $GuestDest" 'INFO'
             if ($WantExclusion) { Write-L "[乾跑] 會在 VM 內加 Defender 排除:$GuestDest" 'INFO' }
         } else {
-            $n = @(Get-ChildItem -Path $SourcePath.TrimEnd('\') -Recurse -File -ErrorAction SilentlyContinue).Count
+            $n = @(Get-ChildItem -LiteralPath (Get-SourceRoot $SourcePath) -Recurse -File -Force -ErrorAction SilentlyContinue).Count
             Write-L "[乾跑] 無帳密 → 用 Copy-VMFile 逐檔推送 $n 個檔案到「$($Info.Name)」的 $GuestDest" 'INFO'
             if ($WantExclusion) { Write-L '[乾跑] 這條路線設不了 Defender 排除(見說明)' 'WARN' }
         }
@@ -1321,7 +1339,7 @@ function Copy-ToRunningVm {
         Write-L "目的資料夾就緒:$GuestDest" 'OK'
 
         Write-L '複製中(VMBus,不走網路)...' 'STEP'
-        Copy-Item -Path (Join-Path $SourcePath '*') -Destination $GuestDest -ToSession $sess -Recurse -Force -ErrorAction Stop
+        Copy-Item -Path (Join-Path ([WildcardPattern]::Escape($SourcePath)) '*') -Destination $GuestDest -ToSession $sess -Recurse -Force -ErrorAction Stop
         Write-L '複製完成' 'OK'
         $success = $true
 
@@ -1444,7 +1462,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 0
     }
 
-    if (-not (Test-Path $Source)) {
+    if (-not (Test-Path -LiteralPath $Source)) {
         Write-L "來源資料夾不存在:$Source" 'ERR'
         exit 1
     }

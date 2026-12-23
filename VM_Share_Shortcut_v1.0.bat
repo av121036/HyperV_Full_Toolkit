@@ -72,6 +72,7 @@ foreach ($n in $HostName, "$HostName.local", "$HostName.mshome.net") {
 if (-not $server) {
     Write-Host "[X] 用名稱 $HostName 連不到主機,捷徑沒有改動。" -ForegroundColor Red
     Write-Host '    請檢查:名稱有沒有打錯、主機有沒有開機、主機有沒有跑過 Host_Share_v1.5.bat。'
+    Write-Host "    如果在這台 VM 跑過 Update_Host_IP,C:\Windows\System32\drivers\etc\hosts 可能還有 $HostName 的舊 IP,請重跑一次輸入新 IP。"
     Write-Host '    都沒問題還是不行的話,請到路由器設定「DHCP 保留」,固定主機的 IP。'
     exit 1
 }
@@ -90,8 +91,14 @@ function Test-Share([string]$Path) {
 # 3. 修好桌面上用 IP 的捷徑
 $shell = New-Object -ComObject WScript.Shell
 $fixed = 0
+$failed = 0
 foreach ($f in Get-ChildItem -LiteralPath $Desktop -Filter *.lnk) {
     $lnk = $shell.CreateShortcut($f.FullName)
+    # 檔名有系統字碼頁沒有的字(簡體、韓文等)時,WScript.Shell 讀不到內容
+    if (-not $lnk.TargetPath -and [Text.Encoding]::Default.GetString([Text.Encoding]::Default.GetBytes($f.FullName)) -cne $f.FullName) {
+        Write-Host "[!] 讀不到捷徑「$($f.BaseName)」(檔名有特殊文字)。如果它指向共享資料夾,請先改檔名再重跑,或手動改成 \\$server\..." -ForegroundColor Yellow
+        continue
+    }
     if ($lnk.TargetPath -notmatch '^\\\\\d{1,3}(?:\.\d{1,3}){3}\\(.+)$') { continue }
     $new = "\\$server\" + $Matches[1]
     Write-Host ''
@@ -100,11 +107,20 @@ foreach ($f in Get-ChildItem -LiteralPath $Desktop -Filter *.lnk) {
     Write-Host "  新:$new"
     if ((Read-Host '要改成新的嗎?(Y/N)') -notmatch '^[Yy]') { continue }
     if (-not (Test-Share $new)) { Write-Host '[X] 新路徑打不開,這個捷徑沒有改。' -ForegroundColor Red; continue }
+    $oldHost = $lnk.TargetPath.Substring(0, $lnk.TargetPath.IndexOf('\', 2) + 1)
     $lnk.TargetPath = $new
-    $lnk.Save()
+    # 「開始位置」也是同一個舊 IP 的話一起改
+    if ($lnk.WorkingDirectory.StartsWith($oldHost)) { $lnk.WorkingDirectory = "\\$server\" + $lnk.WorkingDirectory.Substring($oldHost.Length) }
+    try { $lnk.Save() }
+    catch {
+        $failed++
+        Write-Host "[X] 捷徑存不進去,沒有改(可能是唯讀或沒有權限):$($_.Exception.Message)" -ForegroundColor Red
+        continue
+    }
     $fixed++
     Write-Host '[OK] 已改好。' -ForegroundColor Green
 }
+if ($failed) { Write-Host ''; Write-Host "[X] 有 $failed 個捷徑沒改成功,改好 $fixed 個。" -ForegroundColor Red; exit 1 }
 if ($fixed) { Write-Host ''; Write-Host "完成,改好 $fixed 個捷徑。" -ForegroundColor Green; exit 0 }
 
 # 4. 沒有改到任何捷徑,就建立新的
@@ -118,6 +134,7 @@ $file = Join-Path $Desktop ((Split-Path $share -Leaf) + '.lnk')
 if (Test-Path -LiteralPath $file) { $file = Join-Path $Desktop ((Split-Path $share -Leaf) + " ($HostName).lnk") }
 $lnk = $shell.CreateShortcut($file)
 $lnk.TargetPath = $path
-$lnk.Save()
+try { $lnk.Save() }
+catch { Write-Host "[X] 捷徑建立失敗:$($_.Exception.Message)" -ForegroundColor Red; exit 1 }
 Write-Host "[OK] 已建立桌面捷徑:$file -> $path" -ForegroundColor Green
 exit 0

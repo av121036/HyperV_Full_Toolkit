@@ -253,15 +253,14 @@ $tabCopy.Controls.Add($lblCopyNote)
 $script:GameJobs = @()
 $script:GuiExit = 0
 
-# 還要多少空間 = 來源大小 - 目的端已存在的同名檔大小
+# 還要多少空間 = 每個檔案比目的端同名檔多出來的部分 (變小的檔案不拿來抵,因為複製順序不一定)
 function Get-CopyBytes([string]$Src, [string]$Dst) {
     $sum = [long]0
     foreach ($f in (Get-ChildItem -LiteralPath $Src -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-        $sum += $f.Length
         $old = New-Object System.IO.FileInfo (Join-Path $Dst $f.FullName.Substring($Src.Length + 1))
-        if ($old.Exists) { $sum -= $old.Length }
+        if ($old.Exists) { $sum += [math]::Max([long]0, $f.Length - $old.Length) } else { $sum += $f.Length }
     }
-    return [math]::Max([long]0, $sum)
+    return $sum
 }
 
 function Refresh-VMList {
@@ -368,9 +367,9 @@ $btnCopy.Add_Click({
             foreach ($j in $sel) { $need += Get-CopyBytes $j.Src (Join-Path $vmDrive $j.DstRel) }
             $vol = Get-Volume -DriveLetter $sysPart.DriveLetter -ErrorAction Stop
             Log-Info ('VM 系統碟剩餘空間: {0:N1} GB / {1:N1} GB,這次需要 {2:N1} GB' -f ($vol.SizeRemaining / 1GB), ($vol.Size / 1GB), ($need / 1GB))
-            if ($vol.SizeRemaining -lt $need + 1GB) { throw 'VM 系統碟空間不足 (要多留 1 GB),沒有複製任何檔案' }
+            if ($need -gt 0 -and $vol.SizeRemaining -lt $need + 1GB) { throw 'VM 系統碟空間不足 (要多留 1 GB),沒有複製任何檔案' }
             $vhd = Get-VHD -Path $vhdPath -ErrorAction Stop
-            if ($vhd.VhdType -ne 'Fixed' -and $vhdPath -match '^[A-Za-z]:') {
+            if ($need -gt 0 -and $vhd.VhdType -ne 'Fixed' -and $vhdPath -match '^[A-Za-z]:') {
                 # 動態磁碟會長大,主機磁碟也要夠
                 $grow = [math]::Min($need, [math]::Max([long]0, $vhd.Size - $vhd.FileSize))
                 $hostVol = Get-Volume -DriveLetter $vhdPath.Substring(0, 1) -ErrorAction Stop
@@ -584,12 +583,12 @@ $btnIPRefresh.Add_Click({ Refresh-IPList })
 $btnBrowse.Add_Click({
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
     $dlg.Description = '選擇共享資料夾 (不存在會自動建立)'
-    if (Test-Path $txtSharePath.Text) { $dlg.SelectedPath = $txtSharePath.Text }
+    if (Test-Path -LiteralPath $txtSharePath.Text) { $dlg.SelectedPath = $txtSharePath.Text }
     if ($dlg.ShowDialog() -eq 'OK') { $txtSharePath.Text = $dlg.SelectedPath }
 })
 
 $btnOpenShare.Add_Click({
-    if (Test-Path $txtSharePath.Text) { Start-Process explorer.exe -ArgumentList $txtSharePath.Text }
+    if (Test-Path -LiteralPath $txtSharePath.Text) { Start-Process explorer.exe -ArgumentList $txtSharePath.Text }
     else { Log-Err ('資料夾不存在: ' + $txtSharePath.Text) }
 })
 
@@ -610,7 +609,7 @@ $btnShare.Add_Click({
         Log-Step ('建立 SMB 共享: \\{0}\{1}  (備援 \\{2}\{1})' -f $hostName, $shareName, $hostIp)
 
         # 1. 資料夾
-        $existed = Test-Path $sharePath
+        $existed = Test-Path -LiteralPath $sharePath
         if (-not $existed) {
             New-Item -Path $sharePath -ItemType Directory -Force | Out-Null
             Log-OK ('已建立資料夾: ' + $sharePath)
@@ -822,7 +821,7 @@ echo.
 pause
 exit /b 1
 "@
-        Set-Content -Path (Join-Path $sharePath 'VM_Share_Connect_v1.5.bat') -Value $vmConnectBat -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $sharePath 'VM_Share_Connect_v1.5.bat') -Value $vmConnectBat -Encoding ASCII
 
         $updateIpBat = @"
 @echo off
@@ -867,10 +866,19 @@ if "%NEW_IP%"=="" (
 
 echo.
 echo [1/3] Backup current hosts file...
-copy /Y "%HOSTS_FILE%" "%HOSTS_FILE%.bak" >nul
+if exist "%HOSTS_FILE%.bak" echo       (backup from an earlier run is kept)
+if not exist "%HOSTS_FILE%.bak" copy /Y "%HOSTS_FILE%" "%HOSTS_FILE%.bak" >nul
 
 echo [2/3] Remove old %HOST_NAME% entries...
-findstr /v /i /c:"%HOST_NAME%" "%HOSTS_FILE%" > "%TEMP%\hosts.new"
+REM Only drop lines whose host field is exactly this name (not MYPC2 or pc.xxx)
+if not exist "%HOSTS_FILE%" type nul > "%HOSTS_FILE%"
+del "%TEMP%\hosts.new" >nul 2>&1
+powershell -NoProfile -Command "`$ErrorActionPreference='Stop'; `$e=[Text.Encoding]::GetEncoding(28591); `$n=[regex]::Escape(`$env:HOST_NAME); `$t=`$e.GetString([IO.File]::ReadAllBytes(`$env:HOSTS_FILE)); if(`$t -and -not `$t.EndsWith([string][char]10)){`$t+=[Environment]::NewLine}; `$k=@(`$t -split '\r?\n' | Where-Object { `$_ -notmatch ('^\s*[0-9a-f:.]+\s+([^#]*\s)?'+`$n+'(\s|#|`$)') }); [IO.File]::WriteAllBytes(`$env:TEMP+'\hosts.new',`$e.GetBytes(`$k -join [Environment]::NewLine))"
+if not exist "%TEMP%\hosts.new" (
+    echo [X] Could not read the hosts file. Nothing changed.
+    pause
+    exit /b 1
+)
 copy /Y "%TEMP%\hosts.new" "%HOSTS_FILE%" >nul
 del "%TEMP%\hosts.new" >nul 2>&1
 
@@ -892,7 +900,7 @@ echo.
 pause
 exit /b 0
 "@
-        Set-Content -Path (Join-Path $sharePath 'Update_Host_IP_v1.5.bat') -Value $updateIpBat -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $sharePath 'Update_Host_IP_v1.5.bat') -Value $updateIpBat -Encoding ASCII
 
         $readme = @"
 # VM 共享資料夾說明 (Game_Share_GUI_v1.0 產生,內容同 Host_Share v1.5)
@@ -930,7 +938,7 @@ VM 端用系統管理員身份執行 Update_Host_IP_v1.5.bat,輸入主機當下 
 最後一行會移除 Everyone 的資料夾權限,原本就有的 Everyone 權限也會一起移除,不需要就不要跑。
 Windows 內建的「檔案及印表機共用」規則不會被移除,其他共享可能還在用。
 "@
-        Set-Content -Path (Join-Path $sharePath 'VM_Share_README.txt') -Value $readme -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $sharePath 'VM_Share_README.txt') -Value $readme -Encoding UTF8
 
         Log-OK ('VM 端檔案已寫入: ' + $sharePath)
         Log ''

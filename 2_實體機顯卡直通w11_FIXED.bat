@@ -60,7 +60,8 @@ if "%RC%"=="2" (
 if not "%RC%"=="0" (
     echo.
     echo ===================================================
-    echo [ERR] Failed. See the message above. VM was NOT changed to NVIDIA.
+    echo [ERR] Failed. See the message above. VM settings may be partly changed.
+    echo       Fix the cause and run this tool again.
     echo ===================================================
     pause
     exit /b 1
@@ -141,7 +142,7 @@ else {
     if (@(Get-VMGpuPartitionAdapter -VM $vmObj).Count -eq 0) { Add-VMGpuPartitionAdapter -VM $vmObj }
 
     $ns = 'root\virtualization\v2'
-    $cs = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "ElementName='$VMName'"
+    $cs = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "Name='$($vmObj.Id.ToString().ToUpper())'"
     if (-not $cs) { Fail 'WMI: Msvm_ComputerSystem not found for VM.' }
     $vssd = Get-CimAssociatedInstance -InputObject $cs -ResultClassName Msvm_VirtualSystemSettingData |
             Where-Object { $_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized' } | Select-Object -First 1
@@ -178,7 +179,7 @@ elseif ($ad[0].PSObject.Properties['InstancePath']) {
 else {
     # old module: cmdlet object has no InstancePath, read HostResource back from WMI
     $ns = 'root\virtualization\v2'
-    $cs = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "ElementName='$VMName'"
+    $cs = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "Name='$($vmObj.Id.ToString().ToUpper())'"
     $vssd = Get-CimAssociatedInstance -InputObject $cs -ResultClassName Msvm_VirtualSystemSettingData |
             Where-Object { $_.VirtualSystemType -eq 'Microsoft:Hyper-V:System:Realized' } | Select-Object -First 1
     $gpsd = @(Get-CimAssociatedInstance -InputObject $vssd -ResultClassName Msvm_GpuPartitionSettingData)

@@ -105,6 +105,7 @@ echo 直接按 Enter 可開啟資料夾選擇視窗
 echo.
 set "folder="
 set /p folder=路徑: 
+if defined folder set "folder=%folder:"=%"
 
 if "%folder%"=="" (
     echo 開啟資料夾選擇視窗...
@@ -149,6 +150,7 @@ powershell -Command "(Get-MpPreference).ExclusionPath"
 echo.
 set "folder="
 set /p folder=請輸入要移除的完整路徑: 
+if defined folder set "folder=%folder:"=%"
 
 if "%folder%"=="" (
     echo [取消] 未輸入路徑
@@ -159,7 +161,7 @@ if "%folder%"=="" (
 :: 先確認路徑真的在清單裡，打錯字不能當成移除成功
 powershell -Command "if ((Get-MpPreference -ErrorAction Stop).ExclusionPath -contains '%folder%') { exit 0 } else { exit 1 }"
 if %errorLevel% neq 0 (
-    echo [失敗] 排除清單裡沒有這個路徑，沒有移除任何項目。請照上面清單完整輸入
+    echo [失敗] 排除清單裡沒有這個路徑，或讀不到 Defender 設定，沒有移除任何項目。請照上面清單完整輸入
     pause
     goto MENU
 )

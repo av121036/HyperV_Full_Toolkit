@@ -9,10 +9,11 @@ set "PS1=%PS1_DIR%\Mesa_DLL_Check_v1.0.ps1"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$p=[regex]::Split([IO.File]::ReadAllText($env:PS1_SELF,[Text.Encoding]::UTF8),'(?m)^#:PS1_FILE (.+?)\r?\n'); [void][IO.Directory]::CreateDirectory($env:PS1_DIR); for($i=1;$i -lt $p.Count;$i+=2){[IO.File]::WriteAllText((Join-Path $env:PS1_DIR $p[$i]),$p[$i+1],(New-Object Text.UTF8Encoding($true)))}"
 if not exist "%PS1%" goto noextract
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -GameFolder "%~dp0."
+set "RC=%errorlevel%"
 del /f /q "%PS1_DIR%\*.ps1" >nul 2>&1
 rd "%PS1_DIR%" >nul 2>&1
 pause
-exit /b 0
+exit /b %RC%
 
 :noextract
 echo [X] Failed to extract the PowerShell part: %PS1%
@@ -185,6 +186,12 @@ Add-Line ""
 Add-Line "Err codes: 126=a DLL file missing, 127=function missing (version mismatch / OS too old), 193=wrong bitness."
 
 $report = Join-Path $GameFolder 'MesaCheck_report.txt'
-[IO.File]::WriteAllLines($report, $out, (New-Object Text.UTF8Encoding($true)))
+try { [IO.File]::WriteAllLines($report, $out, (New-Object Text.UTF8Encoding($true))) }
+catch {
+    Write-Host ""
+    Write-Host "[X] Report NOT saved: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "    Copy the text above, or right-click the .bat and choose Run as administrator."
+    exit 1
+}
 Write-Host ""
 Write-Host "Report saved: $report"
